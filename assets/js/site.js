@@ -18,11 +18,12 @@
   const SQ = window.SQ = window.SQ || {};
   SQ.items = SQ.items || [];
   SQ.byId = SQ.byId || {};
-  SQ.add = def => { SQ.items.push(def); SQ.byId[def.id] = def; };
+  SQ.add = def => { SQC.useShared(def, SQ.SHARED); SQ.items.push(def); SQ.byId[def.id] = def; };
   const esc = SQ.esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
   const PAGES = [
     { href: 'index.html', label: 'Home' },
+    { href: 'data.html', label: 'Dataset' },
     { href: 't0-foundations.html', label: '0 · Foundations' },
     { href: 't1-core.html', label: '1 · Core & traps' },
     { href: 't2-joins.html', label: '2 · Joins' },
@@ -117,7 +118,9 @@
     if (L.dl) out.push(`<a href="${esc(L.dl)}" target="_blank" rel="noopener">DataLemur ↗</a>`);
     if (L.ss) out.push(`<a href="${esc(L.ss)}" target="_blank" rel="noopener">StrataScratch ↗</a>`);
     (L.other || []).forEach(o => out.push(`<a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.label)} ↗</a>`));
-    return out.length ? `<div class="links">${out.join('')}</div>` : '';
+    // Problems run on our shared tables; a link is the original for extra practice, not the same data.
+    const how = L.lc && L.lc.label === 'similar' ? 'A similar idea on another site' : 'The same pattern on its original site';
+    return out.length ? `<div class="links"><span class="muted small">${p.shared ? how + ' (with its own tables):' : ''}</span>${out.join('')}</div>` : '';
   }
   function pills(p) {
     let h = '';
@@ -143,7 +146,10 @@
     const exp = SQC.parseExpected(p.expected);
     let h = '';
     h += `<div class="sec-h">Problem</div>${p.prompt}${linksHTML(p)}`;
-    h += `<div class="sec-h">Schema &amp; sample data</div><pre class="codeblock">${SQ.hl(p.schema.trim())}</pre><div class="schema-tables" data-role="samples"><span class="loading">Loading the tables from PostgreSQL…</span></div>`;
+    h += p.shared
+      ? `<div class="sec-h">Tables used <span class="muted small">· from the <a href="data.html">shared dataset</a></span></div><details class="schema-ddl"><summary>CREATE TABLE statements</summary><pre class="codeblock">${SQ.hl(SQC.schemaFor(p.schema, p.uses))}</pre></details>`
+      : `<div class="sec-h">Schema &amp; sample data</div><pre class="codeblock">${SQ.hl(p.schema.trim())}</pre>`;
+    h += `<div class="schema-tables" data-role="samples"><span class="loading">Loading the tables from PostgreSQL…</span></div>`;
     h += `<div class="sec-h">How to think about it</div><div class="callout idea"><div class="callout-title">Pattern &amp; trick</div>${p.idea}</div>`;
     h += `<div class="sec-h">Solution</div><pre class="codeblock"><button class="copy" data-role="copy">copy</button>${SQ.hl(SQC.cleanCode(p.sql))}</pre>`;
     h += `<div class="sec-h">Every line explained</div><div class="table-scroll"><table class="tbl explained"><tbody>${lines.filter(l => l.code.trim()).map(l => `<tr><td>${l.n}</td><td>${SQ.hl(l.code)}</td><td>${l.note}</td></tr>`).join('')}</tbody></table></div>`;
@@ -187,7 +193,7 @@
 
   function fillSamples(card) {
     const host = card.el.querySelector('[data-role=samples]');
-    const tables = SQC.tablesIn(card.setup);
+    const tables = card.p.shared && card.p.uses.length ? card.p.uses : SQC.tablesIn(card.setup);
     if (!tables.length) { host.innerHTML = '<span class="muted small">(no tables)</span>'; return; }
     Promise.all(tables.map(t => card.run(`SELECT * FROM ${t}`).then(r => [t, r]).catch(e => [t, e]))).then(list => {
       host.innerHTML = list.map(([t, r]) => `<div class="st"><div class="st-name">${esc(t)}</div>${r instanceof Error ? SQ.errHTML(r) : SQ.table(r)}</div>`).join('');
@@ -312,7 +318,36 @@
   }
   function nextList(h) { let n = h.nextElementSibling; while (n && !n.matches('[data-group]') && !n.matches('h2, h3')) n = n.nextElementSibling; return n && n.matches('[data-group]') ? n : null; }
 
+  // The dataset page: every shared table live from PostgreSQL, plus a free query box.
+  function renderDataset(host) {
+    const D = SQ.SHARED;
+    const card = { p: { id: 'dataset', sql: '' }, setup: D.schema + '\n\n' + D.data, schemaName: 'p_dataset' };
+    card.run = SQ.engine.runner(card);
+    host.innerHTML = D.tables.map(t => `<h2 id="t-${t}">${t}</h2><p>${D.about[t]}</p>
+      <details class="schema-ddl"><summary>CREATE TABLE ${t}</summary><pre class="codeblock">${SQ.hl(SQC.schemaFor(D.schema, [t]))}</pre></details>
+      <div data-tbl="${t}"><span class="loading">Loading from PostgreSQL…</span></div>`).join('') +
+      `<h2 id="quirks">Planted on purpose</h2><p>The data is small, but it contains each trap that interviews test. Lessons point back to these:</p>
+      <div class="table-scroll"><table class="tbl">${D.quirks.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('')}</table></div>
+      <h2 id="sandbox">Sandbox</h2><p>Run any query against a fresh copy of the six tables (changes are thrown away on the next run).</p>
+      <textarea class="ed" data-role="sb" spellcheck="false" style="min-height:110px">SELECT c.name, COUNT(o.order_id) AS orders
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.customer_id
+GROUP BY c.customer_id, c.name
+ORDER BY orders DESC, c.name;</textarea>
+      <div class="ed-row"><button class="btn sm primary" data-role="sb-run">▶ Run</button></div><div data-role="sb-out"></div>`;
+    D.tables.forEach(t => card.run(`SELECT * FROM ${t} ORDER BY 1`).then(r => {
+      host.querySelector(`[data-tbl="${t}"]`).innerHTML = `<div class="rt-wrap">${SQ.table(r)}</div><div class="rt-cap">${r.rows.length} rows</div>`;
+    }).catch(e => { host.querySelector(`[data-tbl="${t}"]`).innerHTML = SQ.errHTML(e); }));
+    host.querySelector('[data-role=sb-run]').addEventListener('click', () => {
+      const out = host.querySelector('[data-role=sb-out]');
+      out.innerHTML = '<span class="loading">Running…</span>';
+      card.run(host.querySelector('[data-role=sb]').value).then(r => { out.innerHTML = `<div class="rt-wrap">${SQ.table(r)}</div><div class="rt-cap">${r.rows.length} row(s)</div>`; })
+        .catch(e => { out.innerHTML = SQ.errHTML(e); });
+    });
+  }
+
   SQ.boot = function () {
+    const ds = document.querySelector('[data-dataset]'); if (ds) renderDataset(ds);
     topbar();
     hlStatic(document);
     renderLists();

@@ -7,7 +7,7 @@
 <meta name="description" content="SQL foundations for interviews: SELECT, WHERE, ORDER BY, data types, CASE, CAST and integer division, ROUND, string functions, NULLS FIRST/LAST, INSERT/UPDATE/DELETE, DDL — every example runs on real PostgreSQL in your browser.">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
-<link rel="stylesheet" href="assets/css/style.css?v=2">
+<link rel="stylesheet" href="assets/css/style.css?v=4">
 </head>
 <body>
 <header class="top"></header>
@@ -50,7 +50,7 @@ LIMIT    10 OFFSET 20;                          -- 7. cut
 <li><code>SELECT *</code> is fine for exploring; in production code and interview answers, list the columns — the output contract should not change when someone adds a column.</li>
 <li>Prefer <code>EXISTS</code>/<code>IN</code> to joins when you only need to <i>filter</i> (Tier 2), and write date ranges as half-open intervals <code>[start, end)</code>.</li>
 </ul></div>
-<div data-id="t0-recyclable"></div>
+<div data-id="t0-and-filter"></div>
 <h3 class="group-h" id="g-select">Problems · filtering &amp; sorting</h3>
 <div data-group="t0:select"></div>
 
@@ -252,11 +252,12 @@ DROP TABLE IF EXISTS orders;
 <p class="foot">SQL Notes · Tier 0. Every query on this page is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against its expected output before publishing. Problems are described in our own words; links go to the original sites.</p>
 </section></main>
 </div>
-<script src="assets/js/core.js?v=2"></script>
-<script src="assets/js/site.js?v=2"></script>
-<script src="assets/js/engine.js?v=2"></script>
-<script src="assets/js/viz.js?v=2"></script>
-<script src="assets/data/t0.js?v=2"></script>
+<script src="assets/js/core.js?v=3"></script>
+<script src="assets/js/site.js?v=3"></script>
+<script src="assets/js/engine.js?v=3"></script>
+<script src="assets/js/viz.js?v=3"></script>
+<script src="assets/data/shared.js?v=3"></script>
+<script src="assets/data/t0.js?v=3"></script>
 <script>SQ.boot();</script>
 </body>
 </html>

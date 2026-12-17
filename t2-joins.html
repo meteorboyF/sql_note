@@ -7,7 +7,7 @@
 <meta name="description" content="INNER/LEFT/FULL/CROSS joins, fan-out and grain, the ON-vs-WHERE trap, self-joins, semi- and anti-joins, range joins and LATERAL — with a live Join view on real PostgreSQL.">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
-<link rel="stylesheet" href="assets/css/style.css?v=2">
+<link rel="stylesheet" href="assets/css/style.css?v=4">
 </head>
 <body>
 <header class="top"></header>
@@ -27,7 +27,7 @@
 <tr><td><code>LEFT [OUTER] JOIN</code></td><td>matched pairs + every left row</td><td>left rows kept, right columns NULL</td><td>"<b>every</b> customer, with orders if any"</td></tr>
 <tr><td><code>RIGHT [OUTER] JOIN</code></td><td>mirror of LEFT</td><td>right rows kept</td><td>rarely written — swap the tables and use LEFT</td></tr>
 <tr><td><code>FULL [OUTER] JOIN</code></td><td>matched + unmatched from both sides</td><td>both kept, other side NULL</td><td>"reconcile two lists", "what's in A or B"</td></tr>
-<tr><td><code>CROSS JOIN</code></td><td>every pair (n × m)</td><td>— (no condition)</td><td>"every student × every subject", calendars, grids</td></tr>
+<tr><td><code>CROSS JOIN</code></td><td>every pair (n × m)</td><td>— (no condition)</td><td>"every customer × every event type", calendars, grids</td></tr>
 </table></div>
 <pre class="sql">
 SELECT … FROM a JOIN b ON b.a_id = a.id;         -- explicit condition (preferred)
@@ -51,7 +51,7 @@ SELECT … FROM a, b WHERE b.a_id = a.id;          -- old comma syntax = CROSS J
 <ul>
 <li><b>Grain</b> = what one row represents ("one row per order", "one row per order line"). Write it down for every table and for the result you want.</li>
 <li>Joining a coarse table to a finer one multiplies the coarse rows. Fine if you aggregate at the fine grain; wrong if you sum coarse columns afterwards (an order's shipping fee counted once per line).</li>
-<li>Joining one table to <b>two</b> independent child tables multiplies them by each other (<i>items × payments</i>) — the "chasm trap".</li>
+<li>Joining one table to <b>two</b> independent child tables multiplies them by each other (<i>order lines × events</i>): the "chasm trap".</li>
 <li>Fix: <b>aggregate each child to the parent's grain first</b> (subquery/CTE), then join one-to-one. Or use <code>EXISTS</code> when you only needed to test for a match.</li>
 <li>Check: <code>SELECT COUNT(*), COUNT(DISTINCT order_id)</code> after a join. If they differ when you expected one row per order, you have fan-out.</li>
 </ul>
@@ -161,11 +161,12 @@ LEFT  JOIN LATERAL (SELECT … ) o ON true                                      
 <p class="foot">SQL Notes · Tier 2. Every query on this page is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against its expected output before publishing. Problems are described in our own words; links go to the original sites.</p>
 </section></main>
 </div>
-<script src="assets/js/core.js?v=2"></script>
-<script src="assets/js/site.js?v=2"></script>
-<script src="assets/js/engine.js?v=2"></script>
-<script src="assets/js/viz.js?v=2"></script>
-<script src="assets/data/t2.js?v=2"></script>
+<script src="assets/js/core.js?v=3"></script>
+<script src="assets/js/site.js?v=3"></script>
+<script src="assets/js/engine.js?v=3"></script>
+<script src="assets/js/viz.js?v=3"></script>
+<script src="assets/data/shared.js?v=3"></script>
+<script src="assets/data/t2.js?v=3"></script>
 <script>SQ.boot();</script>
 </body>
 </html>

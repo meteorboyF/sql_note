@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The dataset — SQL Notes</title>
+<meta name="description" content="The six tables every lesson uses: employees, customers, products, orders, order_items and events, with the traps planted in them and a sandbox to query them.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=4">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+<span class="badge">The dataset</span>
+<h1>One small shop, six tables</h1>
+<p class="lead">Every problem on this site runs on the same six tables, so you learn the data once and can focus on the SQL. A small online shop sells eight products. <b>Customers</b> place <b>orders</b>, each order has <b>order_items</b>, and the website logs <b>events</b>. The shop's <b>employees</b> form a four-level hierarchy. The tables below are loaded live from PostgreSQL running in your browser.</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Table</th><th>Rows</th><th>Key</th><th>Joins to</th></tr>
+<tr><td><a href="#t-employees">employees</a></td><td>12</td><td>emp_id</td><td>itself (manager_id → emp_id)</td></tr>
+<tr><td><a href="#t-customers">customers</a></td><td>12</td><td>customer_id</td><td>orders, events</td></tr>
+<tr><td><a href="#t-products">products</a></td><td>8</td><td>product_id</td><td>order_items</td></tr>
+<tr><td><a href="#t-orders">orders</a></td><td>20</td><td>order_id</td><td>customers (customer_id), order_items</td></tr>
+<tr><td><a href="#t-order_items">order_items</a></td><td>26</td><td>(order_id, product_id)</td><td>orders, products</td></tr>
+<tr><td><a href="#t-events">events</a></td><td>30</td><td>event_id</td><td>customers (customer_id)</td></tr>
+</table></div>
+<div class="callout tip"><div class="callout-title">Grain: what one row means</div><p>An <b>orders</b> row is one order and an <b>order_items</b> row is one product in one order. Revenue therefore lives in order_items (<code>qty * unit_price</code>). Joining orders to order_items repeats each order once per line, the fan-out that Tier 2 warns about.</p></div>
+<div data-dataset></div>
+<p class="foot">SQL Notes · the shared dataset. It is defined in <code>assets/data/shared.js</code>, and <code>tools/verify.js</code> runs every lesson against it.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=3"></script>
+<script src="assets/js/site.js?v=3"></script>
+<script src="assets/js/engine.js?v=3"></script>
+<script src="assets/js/viz.js?v=3"></script>
+<script src="assets/data/shared.js?v=3"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

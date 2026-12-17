@@ -309,6 +309,22 @@
     return out;
   }
 
+  // ------------------------------------------------------------------ shared dataset
+  // Problems without their own schema run on the shared dataset. `uses` = the shared tables the
+  // problem's queries mention (shown in the card instead of all six).
+  function useShared(p, shared) {
+    if (p.schema || !shared) return p;
+    p.schema = shared.schema; p.data = shared.data; p.shared = true;
+    const text = blankComments([p.sql, ...(p.tryit || []).map(t => t.sql || ''), ...(p.wrong || []).map(w => w.sql)].join('\n')).toLowerCase();
+    p.uses = p.uses || shared.tables.filter(t => new RegExp('\\b' + t + '\\b').test(text));
+    return p;
+  }
+  function schemaFor(schema, tables) { // the CREATE TABLE statements of just these tables
+    return schema.split(/;\s*\n/).map(x => x.replace(/;\s*$/, '')).filter(st => {
+      const m = /create\s+table\s+(\w+)/i.exec(st); return m && tables.includes(m[1].toLowerCase());
+    }).join(';\n') + ';';
+  }
+
   // ------------------------------------------------------------------ pipeline
   const KEEP = { keep: 1, false: 1, unknown: 1 };
   const kc = p => `CASE WHEN (${p}) THEN 'keep' WHEN NOT (${p}) THEN 'false' ELSE 'unknown' END`;
@@ -619,6 +635,6 @@
   function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 
   return { tokenize, blankComments, sigTokens, analyze, fmtVal, toResult, PARSERS, parseExpected, compare, endsWithOrderBy,
-    splitNotes, cleanCode, lineOf, setupSQL, tablesIn, pipeline, liveRows, joinPlan, joinView, nullSql, esc, short, key,
+    splitNotes, cleanCode, lineOf, setupSQL, tablesIn, useShared, schemaFor, pipeline, liveRows, joinPlan, joinView, nullSql, esc, short, key,
     parseCTEs, splitUnion, recursiveSql, recursionView, rowSql };
 });

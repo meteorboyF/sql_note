@@ -24,7 +24,7 @@ const filter = process.argv[2] || '';
 
 function loadItems() {
   const items = [];
-  const SQ = { add: d => items.push(d) };
+  const SQ = {}; SQ.add = d => items.push(SQC.useShared(d, SQ.SHARED));
   const dir = path.join(ROOT, 'assets/data');
   for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.js')).sort()) {
     const code = fs.readFileSync(path.join(dir, f), 'utf8');

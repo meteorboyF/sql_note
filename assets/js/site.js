@@ -25,8 +25,8 @@
     { href: 'index.html', label: 'Home' },
     { href: 't0-foundations.html', label: '0 · Foundations' },
     { href: 't1-core.html', label: '1 · Core & traps' },
-    { href: '#', label: '2 · Joins', soon: true },
-    { href: '#', label: '3 · Subqueries & CTEs', soon: true },
+    { href: 't2-joins.html', label: '2 · Joins' },
+    { href: 't3-subqueries.html', label: '3 · Subqueries & CTEs' },
     { href: '#', label: '4 · Windows', soon: true },
     { href: '#', label: '5 · Patterns', soon: true },
     { href: '#', label: '6 · Performance', soon: true },
@@ -147,6 +147,12 @@
     h += `<div class="sec-h">How to think about it</div><div class="callout idea"><div class="callout-title">Pattern &amp; trick</div>${p.idea}</div>`;
     h += `<div class="sec-h">Solution</div><pre class="codeblock"><button class="copy" data-role="copy">copy</button>${SQ.hl(SQC.cleanCode(p.sql))}</pre>`;
     h += `<div class="sec-h">Every line explained</div><div class="table-scroll"><table class="tbl explained"><tbody>${lines.filter(l => l.code.trim()).map(l => `<tr><td>${l.n}</td><td>${SQ.hl(l.code)}</td><td>${l.note}</td></tr>`).join('')}</tbody></table></div>`;
+    if (p.demos && p.demos.length) {
+      h += `<div class="sec-h">See it on PostgreSQL</div>`;
+      p.demos.forEach((d, i) => {
+        h += `<div class="tryit"><div class="q">${d.label}</div><pre class="codeblock">${SQ.hl(d.sql.trim())}</pre>${d.note ? `<p class="small">${d.note}</p>` : ''}<button class="btn sm" data-role="demo" data-i="${i}">▶ Run</button><div data-role="demo-out-${i}"></div></div>`;
+      });
+    }
     h += `<div class="sec-h">Run it clause by clause</div><div data-role="viz"></div>`;
     if (exp) h += `<div class="sec-h">Expected output</div>${SQ.table(exp)}<div class="rt-cap">${exp.rows.length} row(s)${(p.ordered !== undefined ? p.ordered : SQC.endsWithOrderBy(p.sql)) ? ' · order matters' : ' · any row order is accepted'}</div>`;
     if ((p.mistakes && p.mistakes.length) || (p.wrong && p.wrong.length)) {
@@ -218,6 +224,11 @@
           const c = exp ? SQC.compare(r, exp, SQC.endsWithOrderBy(w.sql)) : null;
           out.innerHTML = `<div class="rt-cap">PostgreSQL returned ${r.rows.length} row(s)${c && !c.ok ? ' — <b class="bad-msg">not the expected answer</b>' : ''}:</div>` + SQ.table(r);
         }).catch(err => { out.innerHTML = SQ.errHTML(err); });
+      }
+      if (role === 'demo') {
+        const d = p.demos[+b.dataset.i], out = el.querySelector(`[data-role=demo-out-${b.dataset.i}]`);
+        out.innerHTML = '<span class="loading">running…</span>';
+        card.run(d.sql, { after: !!d.after }).then(r => { out.innerHTML = SQ.table(r); }).catch(err => { out.innerHTML = SQ.errHTML(err); });
       }
       if (role === 'try-run') {
         const i = +b.dataset.i, t = p.tryit[i];

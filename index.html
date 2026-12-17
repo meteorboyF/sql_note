@@ -7,7 +7,7 @@
 <meta name="description" content="SQL interview prep from execution order to internals and data modeling. Every query runs on real PostgreSQL in your browser, with a clause-by-clause visualiser.">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
-<link rel="stylesheet" href="assets/css/style.css?v=1">
+<link rel="stylesheet" href="assets/css/style.css?v=2">
 </head>
 <body>
 <header class="top"></header>
@@ -23,9 +23,9 @@
 <div class="tiers">
   <a class="tier" href="t0-foundations.html"><div class="tn">TIER 0</div><h3>Foundations</h3><p>SELECT/WHERE/ORDER BY, types, CASE, CAST and integer division, ROUND, strings and regex, NULLS FIRST/LAST, INSERT/UPDATE/DELETE, RETURNING, DDL.</p><div class="prog" data-progress="t0"></div></a>
   <a class="tier" href="t1-core.html"><div class="tn">TIER 1</div><h3>Core mechanics &amp; traps</h3><p>Logical execution order, three-valued logic and NULL traps, WHERE vs HAVING, conditional aggregation and pivots, ROLLUP/CUBE, set operations.</p><div class="prog" data-progress="t1"></div></a>
-  <div class="tier soon"><div class="tn">TIER 2 · next phase</div><h3>Joins</h3><p>Inner/outer/cross, fan-out, the ON vs WHERE trap, self-joins, semi/anti joins, range and non-equi joins, LATERAL.</p></div>
-  <div class="tier soon"><div class="tn">TIER 3 · next phase</div><h3>Subqueries &amp; CTEs</h3><p>Scalar, IN/ANY/ALL, correlated vs not, materialised vs inlined CTEs, recursive CTEs with cycle guards.</p></div>
-  <div class="tier soon"><div class="tn">TIER 4</div><h3>Window functions</h3><p>Ranking ties, LAG/LEAD, FIRST/LAST_VALUE and the default frame, ROWS vs RANGE vs GROUPS, running totals, QUALIFY.</p></div>
+  <a class="tier" href="t2-joins.html"><div class="tn">TIER 2</div><h3>Joins</h3><p>Inner/outer/cross, fan-out, the ON vs WHERE trap, self-joins, semi/anti joins, range and non-equi joins, LATERAL.</p><div class="prog" data-progress="t2"></div></a>
+  <a class="tier" href="t3-subqueries.html"><div class="tn">TIER 3</div><h3>Subqueries &amp; CTEs</h3><p>Scalar, IN/ANY/ALL, correlated vs not, materialised vs inlined CTEs, recursive CTEs with cycle guards.</p><div class="prog" data-progress="t3"></div></a>
+  <div class="tier soon"><div class="tn">TIER 4 · next phase</div><h3>Window functions</h3><p>Ranking ties, LAG/LEAD, FIRST/LAST_VALUE and the default frame, ROWS vs RANGE vs GROUPS, running totals, QUALIFY.</p></div>
   <div class="tier soon"><div class="tn">TIER 5</div><h3>Cracked patterns</h3><p>Top-N per group, dedup, gaps &amp; islands, sessionization, retention &amp; funnels, medians, relational division, growth, graphs, balances.</p></div>
   <div class="tier soon"><div class="tn">TIER 6</div><h3>Performance</h3><p>EXPLAIN ANALYZE, scan and join algorithms, index types, composite indexes, SARGability, partitioning, N+1, keyset pagination.</p></div>
   <div class="tier soon"><div class="tn">TIER 7</div><h3>Internals &amp; concurrency</h3><p>ACID and WAL, isolation levels and anomalies, MVCC and VACUUM, locking, deadlocks, UPSERT/MERGE, views, SQL injection.</p></div>
@@ -58,12 +58,14 @@
 <p class="foot">SQL Notes · sister site of <a href="https://meteorboyf.github.io/SPL-in-C-Fundamentals/">C / C++ Notes</a>. Problems are described in our own words; links go to the original sites.</p>
 </section></main>
 </div>
-<script src="assets/js/core.js?v=1"></script>
-<script src="assets/js/site.js?v=1"></script>
-<script src="assets/js/engine.js?v=1"></script>
-<script src="assets/js/viz.js?v=1"></script>
-<script src="assets/data/t0.js?v=1"></script>
-<script src="assets/data/t1.js?v=1"></script>
+<script src="assets/js/core.js?v=2"></script>
+<script src="assets/js/site.js?v=2"></script>
+<script src="assets/js/engine.js?v=2"></script>
+<script src="assets/js/viz.js?v=2"></script>
+<script src="assets/data/t0.js?v=2"></script>
+<script src="assets/data/t1.js?v=2"></script>
+<script src="assets/data/t2.js?v=2"></script>
+<script src="assets/data/t3.js?v=2"></script>
 <script>SQ.boot();</script>
 </body>
 </html>

@@ -353,6 +353,14 @@
       return { stages, final: st };
     }
     const fromC = a.clauses.FROM;
+    // 0. WITH: every (non data-changing) CTE as its own stage
+    for (const c of parseCTEs(a)) {
+      if (c.dml) continue;
+      const st = await add({ key: 'cte', name: 'WITH ' + c.name, sql: `${W}SELECT * FROM ${c.name}`, range: lines(c.s, c.e), hlNew: false });
+      st.note = c.recursive
+        ? `<b>Recursive CTE</b> <code>${esc(c.name)}</code>: the anchor part runs once, then the recursive part runs again and again on the rows the previous round produced, until a round produces nothing. All ${plural(st.rows.length, 'row')} it produced are shown${'' }. Open the <b>Recursion</b> tab (when present) to see the rounds one by one.`
+        : `CTE <code>${esc(c.name)}</code> is a named subquery: ${plural(st.rows.length, 'row')}. Later CTEs and the main query can read it like a table. Building a query CTE by CTE lets you check each step on its own — exactly what this stage shows.`;
+    }
     // 1. FROM
     {
       const st = await add({ key: 'from', name: 'FROM', sql: `${W}SELECT * FROM ${a.firstItem}`, range: lines(fromC.s, a.joins.length ? a.joins[0].s - 1 : fromC.e) });
@@ -501,38 +509,104 @@
     if (sig.length === 1 || (sig.length === 3 && sig[1].t === '.')) return { body: rel, alias: last.v };
     return null;
   }
-  // Which join to draw: cfg.index (default 0). Only the first join has a plain table on its left.
+  // Join view for join number idx of a FROM chain. Every relation is wrapped so it carries its own
+  // row number (alias._rn); the left side of join idx is the result of everything before it, and each
+  // left row is identified by the tuple of its relations' _rn values. LATERAL joins have no fixed
+  // right table, so their right-hand rows are shown per left row.
   function joinPlan(sql, idx = 0) {
     const a = analyze(sql);
     if (a.kind !== 'select' || !a.joins || !a.joins.length || a.commaJoin) return null;
-    const j = a.joins[idx]; if (!j || j.natural || j.lateral) return null;
-    const L = relAlias(a.firstItem), R = relAlias(j.rel);
-    if (!L || !R || idx > 0) return null;
-    const num = r => `(SELECT row_number() OVER () AS _rn, * FROM ${r.body} ${r.alias}) ${r.alias}`;
+    const rels = [relAlias(a.firstItem)];
+    for (const jj of a.joins) { if (jj.natural) return null; rels.push(relAlias(jj.rel)); }
+    if (rels.some(r => !r)) return null;
+    const j = a.joins[idx]; if (!j) return null;
     const W = a.W;
+    const num = (r, lateral) => `${lateral ? 'LATERAL ' : ''}(SELECT row_number() OVER () AS _rn, * FROM ${r.body} ${r.alias}) ${r.alias}`;
+    const upTo = k => {
+      let t = num(rels[0]);
+      for (let i = 0; i <= k; i++) { const jj = a.joins[i]; t += ` ${jj.type === 'INNER' ? '' : jj.type + ' '}JOIN ${num(rels[i + 1], jj.lateral)} ${jj.cond}`; }
+      return t;
+    };
+    const prev = rels.slice(0, idx + 1).map(r => r.alias), R = rels[idx + 1];
     return {
-      a, j, L, R,
-      leftSql: `${W}SELECT * FROM ${num(L)} ORDER BY _rn`,
-      rightSql: `${W}SELECT * FROM ${num(R)} ORDER BY _rn`,
-      pairsSql: `${W}SELECT ${L.alias}._rn AS l, ${R.alias}._rn AS r FROM ${num(L)} ${j.type === 'INNER' ? '' : j.type + ' '}JOIN ${num(R)} ${j.cond}`,
+      a, j, idx, prev, R, L: { alias: prev.length === 1 ? prev[0] : prev.join(' ⋈ ') }, lateral: j.lateral,
+      joins: a.joins.map((x, i) => ({ i, text: x.text, type: x.type })),
+      leftSql: `${W}SELECT ${prev.map(x => x + '.*').join(', ')} FROM ${upTo(idx - 1)}`,
+      rightSql: j.lateral ? null : `${W}SELECT * FROM ${num(R)} ORDER BY _rn`,
+      pairsSql: `${W}SELECT ${prev.map(x => x + '._rn').join(', ')}, ${R.alias}._rn${j.lateral ? ', ' + R.alias + '.*' : ''} FROM ${upTo(idx)}`,
     };
   }
-  async function joinView(sql, run, idx) {
+  const hideRn = r => { const keep = r.cols.map((c, i) => c !== '_rn'); return { cols: r.cols.filter((c, i) => keep[i]), rows: r.rows.map(x => x.filter((v, i) => keep[i])) }; };
+  async function joinView(sql, run, idx = 0) {
     const jp = joinPlan(sql, idx); if (!jp) return null;
-    const left = await run(jp.leftSql), right = await run(jp.rightSql), pairs = await run(jp.pairsSql);
-    const out = { plan: jp, left, right, pairs: pairs.rows.map(r => [r[0] === null ? null : +r[0], r[1] === null ? null : +r[1]]) };
+    const left = await run(jp.leftSql), pr = await run(jp.pairsSql);
+    const rnIdx = left.cols.map((c, i) => c === '_rn' ? i : -1).filter(i => i >= 0);
+    const lkey = row => rnIdx.map(i => row[i]).join('|');
+    const lmap = new Map(left.rows.map((r, i) => [lkey(r), i + 1]));
+    const np = jp.prev.length;
+    const pairs = pr.rows.map(r => { const k = r.slice(0, np).join('|'); const l = r.slice(0, np).every(v => v === null) ? null : (lmap.get(k) || null); return [l, r[np] === null ? null : +r[np]]; });
+    const out = { plan: jp, left: hideRn(left), pairs };
+    if (jp.lateral) {
+      out.lateralCols = pr.cols.slice(np + 2);
+      out.lateralRows = pr.rows.map(r => r.slice(np + 2));
+    } else out.right = hideRn(await run(jp.rightSql));
     // The ON-vs-WHERE trap: a LEFT JOIN whose WHERE filters on the right table's columns.
     const { a, j, R } = jp;
-    if (j.type === 'LEFT' && a.joins.length === 1 && a.where && /^on\b/i.test(j.cond) && new RegExp('\\b' + R.alias.replace(/"/g, '') + '\\.').test(a.where)) {
-      out.trap = {
-        where: a.where,
-        whereSql: `${a.W}SELECT * FROM ${a.from} WHERE ${a.where}`,
-        onSql: `${a.W}SELECT * FROM ${a.firstItem} LEFT JOIN ${j.rel} ${j.cond} AND (${a.where})`,
-      };
-      out.trap.whereRes = await run(out.trap.whereSql);
-      out.trap.onRes = await run(out.trap.onSql);
+    if (j.type === 'LEFT' && !j.lateral && a.where && /^on\b/i.test(j.cond) && new RegExp('\\b' + R.alias.replace(/"/g, '') + '\\.').test(a.where)) {
+      const trap = { where: a.where, whereSql: `${a.W}SELECT * FROM ${a.from} WHERE ${a.where}`, onSql: `${a.W}SELECT * FROM ${a.from.replace(j.text, j.text + ' AND (' + a.where + ')')}` };
+      try { trap.whereRes = await run(trap.whereSql); trap.onRes = await run(trap.onSql); out.trap = trap; } catch (e) { /* WHERE also mentions later tables: no side-by-side */ }
     }
     return out;
+  }
+
+  // ------------------------------------------------------------------ CTEs and recursion
+  function parseCTEs(a) {
+    if (!a || !a.W) return [];
+    const sig = a.sig, src = a.src, out = [];
+    let i = 1, recursive = false;
+    if (sig[i] && sig[i].u === 'RECURSIVE') { recursive = true; i++; }
+    while (i < sig.length && sig[i].s < a.selS) {
+      const nameTok = sig[i++];
+      if (sig[i] && sig[i].t === '(') i = matchParen(sig, i) + 1;
+      if (sig[i] && sig[i].u === 'AS') i++;
+      if (sig[i] && sig[i].u === 'NOT') i++;
+      if (sig[i] && sig[i].u === 'MATERIALIZED') i++;
+      if (!sig[i] || sig[i].t !== '(') break;
+      const close = matchParen(sig, i);
+      const body = src.slice(sig[i].e, sig[close].s).trim();
+      let k = close + 1;
+      while (k < sig.length && sig[k].s < a.selS && !(sig[k].t === ',' && sig[k].d === 0)) k++;
+      out.push({ name: nameTok.v, body, s: nameTok.s, e: sig[k - 1].e, recursive: recursive && new RegExp('\\b' + nameTok.v + '\\b', 'i').test(body), dml: /^\s*(insert|update|delete|merge)\b/i.test(body) });
+      i = k + 1;
+    }
+    return out;
+  }
+  // Split "anchor UNION [ALL] recursive" at the top-level UNION.
+  function splitUnion(body) {
+    const sig = sigTokens(body);
+    const u = sig.findIndex(t => t.d === 0 && t.u === 'UNION');
+    if (u < 0) return null;
+    const all = sig[u + 1] && sig[u + 1].u === 'ALL';
+    return { anchor: body.slice(0, sig[u].s).trim(), op: all ? 'UNION ALL' : 'UNION', step: body.slice(sig[u + (all ? 2 : 1)].s).trim() };
+  }
+  // cfg {cte, level, order?}: the recursive CTE's rows, by iteration (level column = iteration number).
+  function recursiveSql(sql, cfg) {
+    const a = analyze(sql);
+    if (a.kind !== 'select' || !a.W) return null;
+    return `${a.W}SELECT * FROM ${cfg.cte} ORDER BY ${cfg.level}${cfg.order ? ', ' + cfg.order : ''}`;
+  }
+  async function recursionView(sql, run, cfg) {
+    const q = recursiveSql(sql, cfg); if (!q) return null;
+    const res = await run(q);
+    const li = res.cols.indexOf(cfg.level);
+    const cte = parseCTEs(analyze(sql)).find(c => c.name.toLowerCase() === cfg.cte.toLowerCase());
+    return { res, li, parts: cte ? splitUnion(cte.body) : null, levels: [...new Set(res.rows.map(r => r[li]))] };
+  }
+
+  // Per-row view: evaluate expressions (e.g. correlated subqueries) for every row of `from`.
+  function rowSql(cfg) {
+    const from = /^\s*(select|with|values)\b/i.test(cfg.from) ? `(${cfg.from}) AS s` : cfg.from;
+    return `SELECT ${cfg.show || '*'}, ${cfg.exprs.map(e => `(${e.sql || e}) AS "${short(e.label || e.sql || e, 60).replace(/"/g, "'")}"`).join(', ')} FROM ${from}${cfg.order ? ' ORDER BY ' + cfg.order : ''}`;
   }
 
   // ------------------------------------------------------------------ NULL view
@@ -545,5 +619,6 @@
   function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 
   return { tokenize, blankComments, sigTokens, analyze, fmtVal, toResult, PARSERS, parseExpected, compare, endsWithOrderBy,
-    splitNotes, cleanCode, lineOf, setupSQL, tablesIn, pipeline, liveRows, joinPlan, joinView, nullSql, esc, short, key };
+    splitNotes, cleanCode, lineOf, setupSQL, tablesIn, pipeline, liveRows, joinPlan, joinView, nullSql, esc, short, key,
+    parseCTEs, splitUnion, recursiveSql, recursionView, rowSql };
 });

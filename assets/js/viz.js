@@ -11,8 +11,8 @@
   'use strict';
   const SQ = window.SQ;
   const esc = SQ.esc;
-  const ORDER = ['FROM', 'JOIN', 'WHERE', 'GROUP BY', 'HAVING', 'SELECT', 'DISTINCT', 'ORDER BY', 'LIMIT'];
-  const KEYMAP = { from: 'FROM', join: 'JOIN', where: 'WHERE', group: 'GROUP BY', having: 'HAVING', select: 'SELECT', distinct: 'DISTINCT', order: 'ORDER BY', limit: 'LIMIT' };
+  const ORDER = ['WITH', 'FROM', 'JOIN', 'WHERE', 'GROUP BY', 'HAVING', 'SELECT', 'DISTINCT', 'ORDER BY', 'LIMIT'];
+  const KEYMAP = { cte: 'WITH', from: 'FROM', join: 'JOIN', where: 'WHERE', group: 'GROUP BY', having: 'HAVING', select: 'SELECT', distinct: 'DISTINCT', order: 'ORDER BY', limit: 'LIMIT' };
 
   SQ.viz = function (host, card, opts = {}) {
     const { p } = card;
@@ -32,6 +32,8 @@
 
     const panes = [pipelinePane(V)];
     if (p.join !== false && SQC.joinPlan(card.sql)) panes.push(joinPane(V));
+    if (p.recursive) panes.push(recursionPane(V));
+    if (p.rows) panes.push(rowPane(V));
     if (p.nulls || (p.tabs || []).includes('null')) panes.push(nullPane(V));
     panes.push(editPane(V));
     V.panes = panes;
@@ -43,7 +45,7 @@
       const stepUI = n > 0;
       host.querySelectorAll('.viz-bar .btn, .viz-bar .spd').forEach(b => { if (b.dataset.a !== 'quiz') b.disabled = !stepUI; });
       $('.scrub').max = Math.max(0, n - 1); $('.scrub').value = pn.idx || 0; $('.scrub').disabled = !stepUI;
-      $('.stepc').textContent = stepUI ? `${pn.unit || 'step'} ${(pn.idx || 0) + 1} / ${n}` : '';
+      $('.stepc').textContent = !stepUI ? '' : (pn.summaryLast && (pn.idx || 0) === n - 1) ? `all ${n - 1} ${pn.unit}s` : `${pn.unit || 'step'} ${(pn.idx || 0) + 1} / ${pn.summaryLast ? n - 1 : n}`;
       $('[data-a=play]').textContent = V.timer ? '⏸ Pause' : '▶ Run';
     };
     V.sync = sync;
@@ -138,9 +140,9 @@
       else {
         chips = ORDER.map(name => {
           const ks = S.map((s, k) => KEYMAP[s.key] === name ? k : -1).filter(k => k >= 0);
-          if (!ks.length) return `<span class="stage-chip skip" title="this query has no ${name}">${name}</span>`;
+          if (!ks.length) return name === 'WITH' ? '' : `<span class="stage-chip skip" title="this query has no ${name}">${name}</span>`;
           return ks.map(k => `<span class="stage-chip ${k === i ? 'cur' : k < i ? 'done' : ''}" data-i="${k}" title="${esc(S[k].name)}">${esc(S[k].name)}</span>`).join('<i>→</i>');
-        }).join('<i>→</i>');
+        }).filter(Boolean).join('<i>→</i>');
       }
       pn.el.querySelector('.stages').innerHTML = chips;
       pn.el.querySelector('[data-r=code]').innerHTML = codeHTML(V.card.sql, st.range, S.slice(0, i).map(s => s.range));
@@ -178,70 +180,83 @@
 
   // ---------------------------------------------------------------- Join view
   function joinPane(V) {
-    const pn = { label: 'Join view', unit: 'left row', idx: 0 };
+    const pn = { label: 'Join view', unit: 'left row', summaryLast: true, idx: 0, ji: (V.card.p.join && V.card.p.join.index) || 0 };
     pn.count = () => pn.jv ? pn.jv.left.rows.length + 1 : 0;
-    pn.activate = () => onceReady(pn, async () => {
-      pn.jv = await SQC.joinView(V.card.sql, V.card.run);
-      if (!pn.jv) { pn.el.innerHTML = '<div class="muted">This query has no simple join to draw.</div>'; pn.count = () => 0; return; }
+    const build = async () => {
+      pn.jv = await SQC.joinView(V.card.sql, V.card.run, pn.ji);
+      if (!pn.jv) { pn.el.innerHTML = '<div class="muted">This query has no join that can be drawn.</div>'; return; }
       const { plan, left, right, trap } = pn.jv;
-      const hide = r => ({ cols: r.cols.slice(1), rows: r.rows.map(x => x.slice(1)) });
-      let h = `<div class="now-line"><b>${esc(plan.j.type)} JOIN</b> · <code>${esc(SQC.short(plan.j.cond, 70))}</code></div>
-        <div class="viz-now" data-r="note" style="margin:.4rem 0 .7rem"></div>
-        <div class="jv"><div class="side l"><div class="st-name">${esc(plan.L.alias)} (left)</div>${SQ.table(hide(left))}</div><svg></svg>
-        <div class="side r"><div class="st-name">${esc(plan.R.alias)} (right)</div>${SQ.table(hide(right))}</div></div>
-        <div class="jv-sum" data-r="sum"></div>`;
+      const typeTxt = plan.j.type === 'INNER' ? 'INNER' : plan.j.type;
+      let h = '';
+      if (plan.joins.length > 1) h += `<div class="stages">${plan.joins.map(x => `<span class="stage-chip ${x.i === pn.ji ? 'cur' : ''}" data-ji="${x.i}">join ${x.i + 1}: ${esc(SQC.short(x.text, 38))}</span>`).join('')}</div>`;
+      h += `<div class="now-line"><b>${esc(typeTxt)} JOIN${plan.lateral ? ' LATERAL' : ''}</b>${plan.j.cond ? ' · <code>' + esc(SQC.short(plan.j.cond, 70)) + '</code>' : ''}</div>`;
+      if (plan.idx > 0) h += `<p class="small muted">The left side of join ${plan.idx + 1} is the <b>result of everything before it</b> (${esc(plan.L.alias)}), one row per combination produced so far.</p>`;
+      if (plan.lateral) h += `<p class="small muted">LATERAL: the right side is a subquery that may refer to the current left row, so it is re-run <b>for every left row</b>. There is no fixed right table — each step shows what it returned for that row.</p>`;
+      h += `<div class="viz-now" data-r="note" style="margin:.4rem 0 .7rem"></div>`;
+      if (plan.lateral) h += `<div class="grid2"><div><div class="st-name">${esc(plan.L.alias)} (left)</div><div class="side l">${SQ.table(left)}</div></div><div><div class="st-name">${esc(plan.R.alias)} — rows for the current left row</div><div data-r="lat"></div></div></div>`;
+      else h += `<div class="jv"><div class="side l"><div class="st-name">${esc(plan.L.alias)} (left)</div>${SQ.table(left)}</div><svg></svg>
+        <div class="side r"><div class="st-name">${esc(plan.R.alias)} (right)</div>${SQ.table(right)}</div></div>`;
+      h += `<div class="jv-sum" data-r="sum"></div>`;
       if (trap) {
         const same = SQC.compare(trap.whereRes, trap.onRes, false).ok;
-        h += `<div class="callout ${same ? 'tip' : 'trap'}"><div class="callout-title">The ON vs WHERE trap — ${same ? 'checked, and this query is safe' : 'this query falls into it'}</div>
-          <p>The WHERE clause <code>${esc(SQC.short(trap.where, 60))}</code> tests columns of <b>${esc(plan.R.alias)}</b>, the right side of a LEFT JOIN. For a left row with no match those columns are NULL, so a plain test on them is NULL (not TRUE) and WHERE throws the row away — the LEFT JOIN quietly becomes an INNER JOIN. ${same ? 'Here both versions give the same rows (the condition copes with the NULL-filled rows), but check the comparison:' : '<b>Here the two versions really differ:</b>'}</p>
+        h += `<div class="callout ${same ? 'tip' : 'trap'}"><div class="callout-title">ON vs WHERE — ${same ? 'same rows either way here' : 'the placement changes the result here'}</div>
+          <p>The WHERE clause <code>${esc(SQC.short(trap.where, 60))}</code> tests columns of <b>${esc(plan.R.alias)}</b>, the right side of a LEFT JOIN. For a left row with no match those columns are NULL, so a plain test on them is NULL (not TRUE) and WHERE throws the row away — the LEFT JOIN quietly becomes an INNER JOIN. ${same ? 'Here both versions give the same rows (the condition copes with the NULL-filled rows), but check the comparison:' : '<b>Here the two versions really differ</b> — make sure yours answers the question:'}</p>${V.card.p.join && V.card.p.join.trapNote ? `<p><b>In this problem:</b> ${V.card.p.join.trapNote}</p>` : ''}
           <div class="grid2"><div><div class="rt-cap"><b>Filter in WHERE</b> → ${trap.whereRes.rows.length} row(s)</div>${SQ.table(trap.whereRes)}</div>
           <div><div class="rt-cap"><b>Filter moved into ON</b> → ${trap.onRes.rows.length} row(s)</div>${SQ.table(trap.onRes)}</div></div>
           <p class="small muted">Which one is right depends on the question: “customers with a paid order” wants WHERE (or an INNER JOIN); “every customer, plus their paid orders if any” wants ON. If you did mean to filter, write <code>INNER JOIN</code> so the intent is visible.</p></div>`;
       }
       pn.el.innerHTML = h;
-      const draw = () => drawLines(pn);
-      pn.draw = draw;
-      window.addEventListener('resize', draw);
-    });
+      pn.el.querySelectorAll('[data-ji]').forEach(c => c.addEventListener('click', () => { pn.ji = +c.dataset.ji; pn.idx = 0; pn.el.innerHTML = `<div class="loading">${engineMsg()}</div>`; build().then(() => V.go(0)); }));
+    };
+    pn.activate = () => onceReady(pn, async () => { await build(); if (!pn.bound) { pn.bound = true; window.addEventListener('resize', () => drawLines(pn)); } });
     pn.show = i => {
       if (!pn.jv) return;
-      const { left, right, pairs, plan } = pn.jv;
+      const { left, pairs, plan } = pn.jv;
+      const right = pn.jv.right || { rows: [] };
+      const keepsLeft = /LEFT|FULL/.test(plan.j.type), keepsRight = /RIGHT|FULL/.test(plan.j.type);
       const nL = left.rows.length, all = i >= nL;
       const lr = [...pn.el.querySelectorAll('.side.l tbody tr')], rr = [...pn.el.querySelectorAll('.side.r tbody tr')];
+      const matchesOf = k => pairs.map((x, n) => [x, n]).filter(([x]) => x[0] === k && x[1] !== null);
       const matchedR = new Set(pairs.filter(x => x[0] !== null && x[1] !== null).map(x => x[1]));
       lr.forEach((tr, k) => {
-        const m = pairs.filter(x => x[0] === k + 1 && x[1] !== null).length;
+        const m = matchesOf(k + 1).length;
         tr.classList.toggle('hot', !all && k === i);
         tr.classList.toggle('nomatch', m === 0);
-        const last = tr.lastElementChild;
         if (!tr.querySelector('.fan')) { const td = document.createElement('td'); td.className = 'fan'; tr.appendChild(td); }
-        tr.querySelector('.fan').textContent = (all || k <= i) ? (m === 0 ? (plan.j.type.match(/LEFT|FULL/) ? '→ NULLs' : '✗ dropped') : m > 1 ? `×${m}` : '×1') : '';
-        void last;
+        tr.querySelector('.fan').textContent = (all || k <= i) ? (m === 0 ? (keepsLeft ? '→ NULLs' : '✗ dropped') : m > 1 ? `×${m}` : '×1') : '';
       });
-      const curR = new Set(all ? [] : pairs.filter(x => x[0] === i + 1 && x[1] !== null).map(x => x[1]));
+      const curR = new Set(all ? [] : matchesOf(i + 1).map(([x]) => x[1]));
       rr.forEach((tr, k) => { tr.classList.toggle('hot', curR.has(k + 1)); tr.classList.toggle('nomatch', all && !matchedR.has(k + 1)); });
-      const note = pn.el.querySelector('[data-r=note]');
-      if (all) {
-        const unR = right.rows.length - matchedR.size, unL = lr.filter(tr => tr.classList.contains('nomatch')).length;
-        note.innerHTML = `<b>All pairs.</b> ${pairs.length} output row(s) from ${nL} left × ${right.rows.length} right rows. ` +
-          (unL ? `${unL} left row(s) had no match → ${plan.j.type.match(/LEFT|FULL/) ? 'kept once with NULLs on the right' : 'dropped'}. ` : '') +
-          (unR ? `${unR} right row(s) never matched → ${plan.j.type.match(/RIGHT|FULL/) ? 'kept with NULLs on the left' : 'not in the result'}.` : '');
-      } else {
-        const m = pairs.filter(x => x[0] === i + 1 && x[1] !== null).map(x => x[1]);
-        const vals = left.rows[i].slice(1).map(v => v === null ? 'NULL' : v).join(', ');
-        note.innerHTML = `Left row ${i + 1} <code>(${esc(vals)})</code>: ` + (m.length === 0
-          ? `no right row makes the ON condition TRUE → ${plan.j.type.match(/LEFT|FULL/) ? '<b>kept once, with NULLs</b> in every right-side column.' : '<b>dropped</b> (inner join).'}`
-          : `matches right row${m.length > 1 ? 's' : ''} ${m.join(', ')} → <b>${m.length} output row${m.length > 1 ? 's' : ''}</b>${m.length > 1 ? ' (fan-out: this left row is repeated)' : ''}.`);
+      if (plan.lateral) {
+        const host = pn.el.querySelector('[data-r=lat]');
+        const rows = all ? [] : matchesOf(i + 1).map(([x, n]) => pn.jv.lateralRows[n]);
+        host.innerHTML = all ? '<div class="rt-empty">Step through the left rows to see what the subquery returned for each.</div>' : SQ.table({ cols: pn.jv.lateralCols, rows });
       }
-      pn.el.querySelector('[data-r=sum]').innerHTML = `Result: <b>${pairs.length}</b> row(s). Left rows: ${nL}, right rows: ${right.rows.length}.`;
+      const note = pn.el.querySelector('[data-r=note]');
+      const total = pairs.length;
+      if (all) {
+        const unL = lr.filter(tr => tr.classList.contains('nomatch')).length;
+        const unR = plan.lateral ? 0 : right.rows.length - matchedR.size;
+        note.innerHTML = `<b>All pairs.</b> ${total} output row(s) from ${nL} left row(s)${plan.lateral ? '' : ` and ${right.rows.length} right row(s)`}. ` +
+          (unL ? `${unL} left row(s) had no match → ${keepsLeft ? 'kept once with NULLs on the right' : 'dropped'}. ` : '') +
+          (unR ? `${unR} right row(s) never matched → ${keepsRight ? 'kept with NULLs on the left' : 'not in the result'}.` : '');
+      } else {
+        const m = matchesOf(i + 1).map(([x]) => x[1]);
+        const vals = left.rows[i].map(v => v === null ? 'NULL' : v).join(', ');
+        note.innerHTML = `Left row ${i + 1} <code>(${esc(SQC.short(vals, 70))})</code>: ` + (m.length === 0
+          ? `${plan.lateral ? 'the subquery returned no row' : 'no right row makes the ON condition TRUE'} → ${keepsLeft ? '<b>kept once, with NULLs</b> in every right-side column.' : '<b>dropped</b>.'}`
+          : `${plan.lateral ? 'the subquery returned' : 'matches right row' + (m.length > 1 ? 's' : '')} ${plan.lateral ? m.length + ' row(s)' : m.join(', ')} → <b>${m.length} output row${m.length > 1 ? 's' : ''}</b>${m.length > 1 ? ' (fan-out: this left row is repeated)' : ''}.`);
+      }
+      pn.el.querySelector('[data-r=sum]').innerHTML = `Result of this join: <b>${total}</b> row(s).`;
       pn.cur = all ? null : i + 1;
       requestAnimationFrame(() => drawLines(pn));
     };
     return pn;
   }
   function drawLines(pn) {
-    if (!pn.jv || pn.el.hidden) return;
-    const box = pn.el.querySelector('.jv'), svg = box.querySelector('svg');
+    if (!pn.jv || pn.jv.plan.lateral || pn.el.hidden) return;
+    const box = pn.el.querySelector('.jv'); if (!box) return;
+    const svg = box.querySelector('svg');
     const b = box.getBoundingClientRect();
     const lr = [...box.querySelectorAll('.side.l tbody tr')], rr = [...box.querySelectorAll('.side.r tbody tr')];
     const lSide = box.querySelector('.side.l').getBoundingClientRect(), rSide = box.querySelector('.side.r').getBoundingClientRect();
@@ -256,6 +271,58 @@
       s += `<circle cx="${x1}" cy="${y1}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/><circle cx="${x2}" cy="${y2}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/>`;
     }
     svg.innerHTML = s;
+  }
+
+  // ---------------------------------------------------------------- Recursion
+  function recursionPane(V) {
+    const pn = { label: 'Recursion', unit: 'round', idx: 0 };
+    const cfg = V.card.p.recursive;
+    pn.count = () => pn.rv ? pn.rv.levels.length + 1 : 0;
+    pn.activate = () => onceReady(pn, async () => {
+      pn.rv = await SQC.recursionView(V.card.sql, V.card.run, cfg);
+      if (!pn.rv) { pn.el.innerHTML = '<div class="muted">No recursive CTE found.</div>'; return; }
+      const parts = pn.rv.parts;
+      pn.el.innerHTML = (parts ? `<div class="grid2"><div><div class="st-name">anchor (runs once → round ${esc(pn.rv.levels[0])})</div><pre class="codeblock">${SQ.hl(parts.anchor)}</pre></div>
+        <div><div class="st-name">recursive part (re-runs on the previous round's rows) · joined with ${parts.op}</div><pre class="codeblock">${SQ.hl(parts.step)}</pre></div></div>` : '') +
+        `<div class="viz-now" data-r="note" style="margin:.5rem 0"></div><div data-r="tbl"></div>
+        <p class="small muted">Rounds are read from the <code>${esc(cfg.level)}</code> column the query itself computes (anchor = ${esc(pn.rv.levels[0])}, +1 per round), so every row here is real output of the CTE.</p>`;
+    });
+    pn.show = i => {
+      if (!pn.rv) return;
+      const { res, li, levels } = pn.rv;
+      const done = i >= levels.length;
+      const upto = new Set(levels.slice(0, Math.min(i + 1, levels.length)));
+      const cur = done ? null : levels[i];
+      const rows = res.rows.filter(r => upto.has(r[li]));
+      const grp = rows.map(r => levels.indexOf(r[li]) + 1);
+      const n = cur === null ? 0 : res.rows.filter(r => r[li] === cur).length;
+      pn.el.querySelector('[data-r=tbl]').innerHTML = SQ.table({ cols: res.cols, rows }, { grp, gkey: rows.map(r => 'round ' + r[li]), cls: k => rows[k][li] === cur ? 'cur' : '' });
+      pn.el.querySelector('[data-r=note]').innerHTML = done
+        ? `<b>Round ${(() => { const l = Number(levels[levels.length - 1]); return Number.isFinite(l) ? l + 1 : levels.length; })()}: the recursive part returned no rows</b>, so the recursion stops. The CTE's result is every row from every round: ${res.rows.length} in total.${cfg.stopNote ? ' ' + cfg.stopNote : ''}`
+        : i === 0 ? `<b>Anchor:</b> the non-recursive part runs once and produces ${n} row(s) (round ${esc(cur)}). These become the "previous round" for the first recursive step.`
+          : `<b>Round ${esc(cur)}:</b> the recursive part ran with <b>only the ${res.rows.filter(r => r[li] === levels[i - 1]).length} row(s) from round ${esc(levels[i - 1])}</b> as its input (not the whole table) and produced ${n} new row(s), highlighted.`;
+    };
+    return pn;
+  }
+
+  // ---------------------------------------------------------------- Per row (correlated subqueries etc.)
+  function rowPane(V) {
+    const cfg = V.card.p.rows;
+    const pn = { label: cfg.label || 'Per row', unit: 'row', idx: 0 };
+    pn.count = () => pn.res ? pn.res.rows.length : 0;
+    pn.activate = () => onceReady(pn, async () => {
+      pn.res = await V.card.run(SQC.rowSql(cfg));
+      pn.nx = cfg.exprs.length;
+      pn.el.innerHTML = `${cfg.note ? `<p style="margin-top:0">${cfg.note}</p>` : ''}<div class="viz-now" data-r="note" style="margin-bottom:.6rem"></div><div data-r="tbl"></div>`;
+    });
+    pn.show = i => {
+      const first = pn.res.cols.length - pn.nx;
+      pn.el.querySelector('[data-r=tbl]').innerHTML = SQ.table(pn.res, { cur: i, hl: pn.res.cols.map((c, j) => j >= first) });
+      const row = pn.res.rows[i];
+      pn.el.querySelector('[data-r=note]').innerHTML = `Outer row ${i + 1} <code>(${esc(SQC.short(row.slice(0, first).map(v => v === null ? 'NULL' : v).join(', '), 70))})</code>: ` +
+        cfg.exprs.map((e, k) => `<code>${esc(SQC.short(e.label || e.sql || e, 50))}</code> = <b>${esc(row[first + k] === null ? 'NULL' : row[first + k])}</b>`).join('; ') + (cfg.stepNote ? '. ' + cfg.stepNote : '.');
+    };
+    return pn;
   }
 
   // ---------------------------------------------------------------- NULL view

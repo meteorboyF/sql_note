@@ -98,7 +98,18 @@ function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n')
       }
     }
     // 5. views, try-its, checks, wrong queries
-    if (p.join !== false && SQC.joinPlan(p.sql || '')) await tryRun('join view failed', () => SQC.joinView(p.sql, run));
+    if (p.join !== false) {
+      const a = SQC.analyze(p.sql || '');
+      for (let ji = 0; a.joins && ji < a.joins.length; ji++) if (SQC.joinPlan(p.sql, ji)) await tryRun(`join view ${ji + 1} failed`, () => SQC.joinView(p.sql, run, ji));
+    }
+    if (p.recursive) {
+      const rv = await tryRun('recursion view failed', () => SQC.recursionView(p.sql, run, p.recursive));
+      if (rv === null && !problems.length) bad('recursion view: no recursive CTE found');
+      if (rv && rv.li < 0) bad(`recursion view: column "${p.recursive.level}" not in the CTE`);
+      if (rv && !rv.parts) bad('recursion view: could not split anchor / recursive part');
+    }
+    if (p.rows) await tryRun('per-row view failed', () => run(SQC.rowSql(p.rows)));
+    for (const [i, d] of (p.demos || []).entries()) await tryRun(`demo ${i + 1} (${d.label}) failed`, () => run(d.sql, { after: !!d.after }));
     if (p.nulls) await tryRun('NULL view failed', () => run(SQC.nullSql(p.nulls)));
     for (const [i, t] of (p.tryit || []).entries()) {
       if (!t.sql) continue;

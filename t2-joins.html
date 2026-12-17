@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 2 · Joins — SQL Notes</title>
+<meta name="description" content="INNER/LEFT/FULL/CROSS joins, fan-out and grain, the ON-vs-WHERE trap, self-joins, semi- and anti-joins, range joins and LATERAL — with a live Join view on real PostgreSQL.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=2">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 2 · Joins</span>
+<h1>Joins</h1>
+<p class="lead">A join is a <b>filtered pairing</b>: take every row of the left side with every row of the right side, keep the pairs that satisfy ON, and — for outer joins — add back the rows that found no partner. Every join bug is one of three things: picking the wrong <b>preserved side</b>, <b>multiplying rows</b> without noticing, or putting a filter in the wrong clause. The <b>Join view</b> tab in each visualiser draws the matched pairs as lines.</p>
+
+<!-- ============================================================== 1 -->
+<h2 id="types"><span class="secnum">1</span>Join types</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Join</th><th>Keeps</th><th>Unmatched rows</th><th>Typical question</th></tr>
+<tr><td><code>[INNER] JOIN</code></td><td>pairs where ON is TRUE</td><td>dropped on both sides</td><td>"orders with their customer"</td></tr>
+<tr><td><code>LEFT [OUTER] JOIN</code></td><td>matched pairs + every left row</td><td>left rows kept, right columns NULL</td><td>"<b>every</b> customer, with orders if any"</td></tr>
+<tr><td><code>RIGHT [OUTER] JOIN</code></td><td>mirror of LEFT</td><td>right rows kept</td><td>rarely written — swap the tables and use LEFT</td></tr>
+<tr><td><code>FULL [OUTER] JOIN</code></td><td>matched + unmatched from both sides</td><td>both kept, other side NULL</td><td>"reconcile two lists", "what's in A or B"</td></tr>
+<tr><td><code>CROSS JOIN</code></td><td>every pair (n × m)</td><td>— (no condition)</td><td>"every student × every subject", calendars, grids</td></tr>
+</table></div>
+<pre class="sql">
+SELECT … FROM a JOIN b ON b.a_id = a.id;         -- explicit condition (preferred)
+SELECT … FROM a JOIN b USING (id);               -- same-named columns; output has ONE id column
+SELECT … FROM a NATURAL JOIN b;                  -- joins on ALL same-named columns: avoid
+SELECT … FROM a, b WHERE b.a_id = a.id;          -- old comma syntax = CROSS JOIN + WHERE
+</pre>
+<div class="callout idea"><div class="callout-title">Tips &amp; tricks</div><ul>
+<li>Before writing a join, answer two questions: <b>which side's rows must all survive?</b> (that one goes on the left of a LEFT JOIN) and <b>what is the grain of each side?</b> (one row per what?).</li>
+<li>To test "was there a match?", check the right side's <b>primary key</b> <code>IS NULL</code> — never a column that can be NULL in real data.</li>
+<li><code>NATURAL JOIN</code> silently changes meaning when someone adds a column with a common name (<code>created_at</code>, <code>name</code>). Never use it.</li>
+<li>Chained joins are evaluated left to right: <code>a LEFT JOIN b … JOIN c ON c.id = b.c_id</code> turns the LEFT JOIN back into an inner one (rows with no b have NULL b.c_id). Make the later join a LEFT JOIN too, or parenthesise.</li>
+</ul></div>
+<div data-id="t2-join-types"></div>
+<h3 class="group-h" id="g-basics">Problems · join basics</h3>
+<div data-group="t2:basics"></div>
+
+<!-- ============================================================== 2 -->
+<h2 id="fanout"><span class="secnum">2</span>Fan-out and grain</h2>
+<p>Joining one row to <i>k</i> matching rows produces <i>k</i> rows. That is the point of a join — and the source of the most common silent bug: <b>inflated SUMs and COUNTs</b>.</p>
+<ul>
+<li><b>Grain</b> = what one row represents ("one row per order", "one row per order line"). Write it down for every table and for the result you want.</li>
+<li>Joining a coarse table to a finer one multiplies the coarse rows. Fine if you aggregate at the fine grain; wrong if you sum coarse columns afterwards (an order's shipping fee counted once per line).</li>
+<li>Joining one table to <b>two</b> independent child tables multiplies them by each other (<i>items × payments</i>) — the "chasm trap".</li>
+<li>Fix: <b>aggregate each child to the parent's grain first</b> (subquery/CTE), then join one-to-one. Or use <code>EXISTS</code> when you only needed to test for a match.</li>
+<li>Check: <code>SELECT COUNT(*), COUNT(DISTINCT order_id)</code> after a join. If they differ when you expected one row per order, you have fan-out.</li>
+</ul>
+<div class="callout trap"><div class="callout-title">COUNT(DISTINCT) and SUM(DISTINCT) are not fixes</div><p><code>COUNT(DISTINCT id)</code> after a fan-out is correct (it counts entities). <code>SUM(DISTINCT amount)</code> is not: two different lines with the same amount get merged. Fix the grain instead.</p></div>
+<h3 class="group-h" id="g-fanout">Problems · fan-out</h3>
+<div data-group="t2:fanout"></div>
+
+<!-- ============================================================== 3 -->
+<h2 id="onwhere"><span class="secnum">3</span>ON vs WHERE in outer joins</h2>
+<p>For an <b>inner</b> join, a condition in ON and the same condition in WHERE give the same rows. For an <b>outer</b> join they do not:</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Condition on…</th><th>in ON of a LEFT JOIN</th><th>in WHERE</th></tr>
+<tr><td>the <b>right</b> (optional) table</td><td>decides which right rows <b>match</b>; every left row still survives</td><td>runs after the join: unmatched rows have NULL there and are <b>removed</b> → the LEFT JOIN becomes an INNER JOIN</td></tr>
+<tr><td>the <b>left</b> (preserved) table</td><td>does <b>not</b> filter left rows — non-qualifying ones survive with NULLs</td><td>filters left rows (usually what you want)</td></tr>
+<tr><td><code>right.pk IS NULL</code></td><td>meaningless (matches nothing)</td><td>the <b>anti-join</b> idiom: keep left rows with no match</td></tr>
+</table></div>
+<div class="callout tip"><div class="callout-title">Rule</div><p>Conditions that describe <b>which rows of the optional table to attach</b> go in ON. Conditions that describe <b>which result rows you want</b> go in WHERE. The Join view of every LEFT JOIN with a WHERE on the right table runs both placements and tells you whether the result changes.</p></div>
+<div data-id="t2-on-vs-where"></div>
+<h3 class="group-h" id="g-onwhere">Problems · ON vs WHERE</h3>
+<div data-group="t2:onwhere"></div>
+
+<!-- ============================================================== 4 -->
+<h2 id="self"><span class="secnum">4</span>Self-joins</h2>
+<p>A table joined to itself under two aliases, each playing a different <b>role</b>: employee and manager, today and yesterday, the earlier and the later event, two users in the same group.</p>
+<pre class="sql">
+SELECT e.name, m.name AS manager
+FROM employees e
+LEFT JOIN employees m ON m.id = e.manager_id;     -- role 1: e = employee, role 2: m = manager
+
+SELECT a.user_id, b.user_id                        -- unordered pairs, each once
+FROM members a JOIN members b
+  ON b.group_id = a.group_id AND a.user_id &lt; b.user_id;   -- &lt; (not &lt;&gt;) removes (x,y)/(y,x) duplicates and (x,x)
+</pre>
+<div class="callout idea"><div class="callout-title">Tips &amp; tricks</div><ul>
+<li>Name aliases after their role (<code>e</code>/<code>m</code>, <code>today</code>/<code>yest</code>), not <code>t1</code>/<code>t2</code>.</li>
+<li>"Previous day" is date arithmetic (<code>d - 1</code>), not <code>id - 1</code>: ids have gaps, and so do dates.</li>
+<li>Many "compare with the previous row" self-joins are clearer with <code>LAG</code>/<code>LEAD</code> (Tier 4) — but LAG gives the previous <i>row</i>, not the previous <i>day</i>.</li>
+<li>Hierarchies of unknown depth (manager's manager's …) need a <b>recursive CTE</b> (Tier 3), not a chain of self-joins.</li>
+</ul></div>
+<h3 class="group-h" id="g-self">Problems · self-joins</h3>
+<div data-group="t2:self"></div>
+
+<!-- ============================================================== 5 -->
+<h2 id="semi"><span class="secnum">5</span>Semi-joins and anti-joins</h2>
+<p>A <b>semi-join</b> returns left rows that have <b>at least one</b> match, each once. An <b>anti-join</b> returns left rows with <b>no</b> match. Neither ever adds columns from the right side or multiplies rows.</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th></th><th>Write it as</th><th>Watch out</th></tr>
+<tr><td>semi-join</td><td><code>WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)</code><br><code>WHERE a.id IN (SELECT a_id FROM b)</code></td><td>a plain JOIN duplicates a once per match (then needs DISTINCT)</td></tr>
+<tr><td>anti-join</td><td><code>WHERE NOT EXISTS (…)</code><br><code>LEFT JOIN b ON … WHERE b.pk IS NULL</code></td><td><code>NOT IN (subquery)</code> returns <b>nothing</b> if the subquery yields a NULL</td></tr>
+</table></div>
+<div class="callout dialect"><div class="callout-title">Dialects</div><p>PostgreSQL, SQL Server, Snowflake and BigQuery plan EXISTS/IN as semi-joins; MySQL 8 does too. Old MySQL (5.5) ran correlated subqueries per row — the origin of "always rewrite IN as JOIN" advice, which is outdated. Spark SQL has explicit <code>LEFT SEMI JOIN</code> / <code>LEFT ANTI JOIN</code>.</p></div>
+<h3 class="group-h" id="g-semi">Problems · semi- and anti-joins</h3>
+<div data-group="t2:semi"></div>
+
+<!-- ============================================================== 6 -->
+<h2 id="range"><span class="secnum">6</span>Non-equi and range joins</h2>
+<p>ON can be any boolean expression: <code>&lt;</code>, <code>BETWEEN</code>, <code>OVERLAPS</code>, range containment. Typical uses: price/version history (SCD2), time windows ("within 30 minutes"), bucketing into bands, overlapping bookings.</p>
+<pre class="sql">
+-- value inside a half-open validity interval [valid_from, valid_to), NULL = still valid
+ON h.key = f.key AND f.ts &gt;= h.valid_from AND (f.ts &lt; h.valid_to OR h.valid_to IS NULL)
+
+-- two intervals overlap (half-open): each starts before the other ends
+ON a.start_at &lt; b.end_at AND b.start_at &lt; a.end_at
+
+-- bucket into bands
+JOIN bands b ON x.score &gt;= b.lo AND x.score &lt; b.hi
+</pre>
+<div class="callout trap"><div class="callout-title">Half-open, not BETWEEN</div><p>If one period ends on the day the next one starts, <code>BETWEEN</code> (inclusive at both ends) matches <b>both</b> on the boundary day and doubles the row. Store and compare intervals as <code>[from, to)</code>: <code>&gt;= from AND &lt; to</code>. And remember <code>x BETWEEN a AND NULL</code> is NULL.</p></div>
+<h3 class="group-h" id="g-range">Problems · range joins</h3>
+<div data-group="t2:range"></div>
+
+<!-- ============================================================== 7 -->
+<h2 id="lateral"><span class="secnum">7</span>LATERAL (CROSS / OUTER APPLY)</h2>
+<p>A subquery in FROM normally cannot see the tables before it. With <code>LATERAL</code> it can, and it is evaluated <b>once per left row</b> — a for-each loop in SQL. Use it for "top N per group", "the latest X for each Y", and calling set-returning functions per row (<code>unnest</code>, <code>generate_series</code>, <code>jsonb_array_elements</code>).</p>
+<pre class="sql">
+FROM customers c
+CROSS JOIN LATERAL (SELECT … WHERE o.customer_id = c.id ORDER BY … LIMIT 3) o   -- drops customers with no rows
+LEFT  JOIN LATERAL (SELECT … ) o ON true                                         -- keeps them, with NULLs
+</pre>
+<div class="callout dialect"><div class="callout-title">Dialects</div><p>SQL Server / Oracle: <code>CROSS APPLY</code> = CROSS JOIN LATERAL, <code>OUTER APPLY</code> = LEFT JOIN LATERAL … ON true. MySQL 8.0.14+: <code>LATERAL</code>. BigQuery/Snowflake: <code>UNNEST</code> / <code>LATERAL FLATTEN</code> for arrays; for top-N per group use <code>ROW_NUMBER() … QUALIFY</code>.</p></div>
+<h3 class="group-h" id="g-lateral">Problems · LATERAL</h3>
+<div data-group="t2:lateral"></div>
+
+<!-- ============================================================== 8 -->
+<h2 id="algos"><span class="secnum">8</span>How joins run (preview of Tier 6)</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Algorithm</th><th>How</th><th>Good when</th></tr>
+<tr><td>Nested loop</td><td>for each outer row, look up matches (ideally via an index)</td><td>small outer side, indexed inner side; the only option for most non-equi joins</td></tr>
+<tr><td>Hash join</td><td>build a hash table on the smaller side, probe with the other</td><td>equality joins on large unsorted inputs</td></tr>
+<tr><td>Merge join</td><td>walk two inputs sorted on the join key</td><td>both inputs already sorted (indexes), equality or range on the key</td></tr>
+</table></div>
+<p>You don't choose the algorithm — the planner does, from table statistics. You influence it with indexes on join keys, by joining on matching types (an <code>int = text</code> join can't use an index), and by keeping join conditions SARGable. Tier 6's Plan view shows which one PostgreSQL picked.</p>
+
+<h2 id="cheat"><span class="secnum">✓</span>Tier 2 cheat sheet</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+<tr><td>LEFT JOIN "lost" rows</td><td>filter on the right table in WHERE</td><td>move it into ON</td></tr>
+<tr><td>totals 2×, 3× too big</td><td>fan-out from joining two child tables</td><td>aggregate each child first</td></tr>
+<tr><td>duplicate entities in the output</td><td>JOIN used only to test existence</td><td><code>EXISTS</code> (semi-join)</td></tr>
+<tr><td>NOT IN returns nothing</td><td>NULL in the subquery</td><td><code>NOT EXISTS</code></td></tr>
+<tr><td>zero-count groups missing</td><td>started from the fact table / inner join</td><td>start from the dimension (or a CROSS JOIN grid), LEFT JOIN facts, <code>COUNT(fact.pk)</code></td></tr>
+<tr><td>COUNT is 1 where it should be 0</td><td><code>COUNT(*)</code> counts the NULL-filled row</td><td><code>COUNT(right.pk)</code></td></tr>
+<tr><td>boundary-day rows doubled / missing</td><td><code>BETWEEN</code> on adjoining periods; NULL end date</td><td>half-open <code>&gt;= from AND &lt; to</code>, handle NULL</td></tr>
+<tr><td>"invalid reference to FROM-clause entry"</td><td>subquery refers to an earlier table</td><td><code>LATERAL</code></td></tr>
+</table></div>
+
+<p class="foot">SQL Notes · Tier 2. Every query on this page is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against its expected output before publishing. Problems are described in our own words; links go to the original sites.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=2"></script>
+<script src="assets/js/site.js?v=2"></script>
+<script src="assets/js/engine.js?v=2"></script>
+<script src="assets/js/viz.js?v=2"></script>
+<script src="assets/data/t2.js?v=2"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

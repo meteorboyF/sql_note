@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 3 · Subqueries &amp; CTEs — SQL Notes</title>
+<meta name="description" content="Scalar, row and table subqueries, ANY/ALL, IN vs EXISTS, correlated subqueries, CTEs and MATERIALIZED, recursive CTEs for hierarchies, series and graphs — run on real PostgreSQL.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=2">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 3 · Subqueries &amp; CTEs</span>
+<h1>Subqueries &amp; CTEs</h1>
+<p class="lead">A subquery is a query used as a value, a list, or a table inside another query. A CTE (<code>WITH</code>) is a subquery with a name, written up front. Together they let you <b>solve a problem in steps</b> — the single most useful habit in an SQL interview. Recursive CTEs add loops: hierarchies, date series and graph walks.</p>
+
+<!-- ============================================================== 1 -->
+<h2 id="kinds"><span class="secnum">1</span>Kinds of subquery</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Kind</th><th>Returns</th><th>Used in</th><th>Example</th></tr>
+<tr><td>Scalar</td><td>one row, one column (or no row → NULL)</td><td>anywhere a value fits: SELECT, WHERE, ORDER BY</td><td><code>salary &gt; (SELECT AVG(salary) FROM e)</code></td></tr>
+<tr><td>Row</td><td>one row, several columns</td><td>row comparisons</td><td><code>(a, b) = (SELECT x, y …)</code></td></tr>
+<tr><td>Column / list</td><td>one column, many rows</td><td><code>IN</code>, <code>ANY</code>, <code>ALL</code></td><td><code>id IN (SELECT customer_id FROM orders)</code></td></tr>
+<tr><td>Table (derived table)</td><td>any rows and columns</td><td>FROM / JOIN (needs an alias in most dialects)</td><td><code>FROM (SELECT … GROUP BY …) t</code></td></tr>
+<tr><td>Existence</td><td>TRUE / FALSE</td><td><code>EXISTS</code>, <code>NOT EXISTS</code></td><td><code>WHERE EXISTS (SELECT 1 FROM …)</code></td></tr>
+</table></div>
+<p>Any of them is <b>correlated</b> if it refers to a column of the outer query; then it is (logically) evaluated once per outer row. An <b>uncorrelated</b> subquery is evaluated once.</p>
+<div class="callout idea"><div class="callout-title">Tips &amp; tricks</div><ul>
+<li>A scalar subquery returning <b>no row</b> is NULL; returning <b>two rows</b> is an error. Wrapping "a query that may return nothing" in <code>SELECT (…)</code> turns nothing into NULL.</li>
+<li>An aggregate without GROUP BY always returns one row — <code>(SELECT MAX(x) FROM t WHERE …)</code> is always a safe scalar subquery.</li>
+<li>Row values compare element by element: <code>(dept, salary) IN (SELECT dept, MAX(salary) … GROUP BY dept)</code> is the classic "top per group" filter.</li>
+<li>Subqueries can nest, but past two levels name the steps with CTEs.</li>
+</ul></div>
+<h3 class="group-h" id="g-scalar">Problems · scalar subqueries, ANY / ALL</h3>
+<div data-group="t3:scalar"></div>
+
+<!-- ============================================================== 2 -->
+<h2 id="anyall"><span class="secnum">2</span>ANY, ALL and the empty set</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Expression</th><th>TRUE when</th><th>Over an empty subquery</th><th>With a NULL in the subquery</th></tr>
+<tr><td><code>x = ANY (q)</code> ≡ <code>x IN (q)</code></td><td>x equals some value</td><td>FALSE</td><td>TRUE if a match exists, else NULL</td></tr>
+<tr><td><code>x &lt;&gt; ALL (q)</code> ≡ <code>x NOT IN (q)</code></td><td>x differs from every value</td><td><b>TRUE</b></td><td>FALSE or <b>NULL</b> — never TRUE</td></tr>
+<tr><td><code>x &gt; ALL (q)</code></td><td>x is larger than every value</td><td><b>TRUE</b></td><td>FALSE or NULL</td></tr>
+<tr><td><code>x &gt; ANY (q)</code></td><td>x is larger than at least one</td><td>FALSE</td><td>TRUE if one qualifies, else NULL</td></tr>
+</table></div>
+<div class="callout trap"><div class="callout-title">MAX is not ALL</div><p><code>x &gt; ALL (q)</code> and <code>x &gt; (SELECT MAX(…) q)</code> agree only when q is non-empty and NULL-free. Over no rows, ALL is TRUE but MAX is NULL (so the comparison is NULL and the row is dropped).</p></div>
+
+<!-- ============================================================== 3 -->
+<h2 id="exists"><span class="secnum">3</span>IN vs EXISTS (and NOT IN vs NOT EXISTS)</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th></th><th>IN / NOT IN</th><th>EXISTS / NOT EXISTS</th></tr>
+<tr><td>Tests</td><td>value membership in a list</td><td>whether a (correlated) query returns any row</td></tr>
+<tr><td>Several columns</td><td>row values: <code>(a, b) IN (SELECT x, y …)</code></td><td>any condition in the subquery's WHERE</td></tr>
+<tr><td>NULL in the subquery</td><td>IN: harmless. <b>NOT IN: zero rows.</b></td><td>no effect</td></tr>
+<tr><td>Performance (PostgreSQL)</td><td>IN → semi-join. NOT IN → usually <i>not</i> an anti-join (because of NULL semantics)</td><td>EXISTS → semi-join, NOT EXISTS → anti-join</td></tr>
+</table></div>
+<div class="callout tip"><div class="callout-title">Default</div><p>Use <code>IN</code> for short literal lists and simple uncorrelated lists, <code>EXISTS</code> for "has at least one related row", and <b>always <code>NOT EXISTS</code> rather than <code>NOT IN (subquery)</code></b>. <code>SELECT 1</code> inside EXISTS is a convention — the select list is ignored.</p></div>
+<h3 class="group-h" id="g-exists">Problems · IN / EXISTS</h3>
+<div data-group="t3:exists"></div>
+
+<!-- ============================================================== 4 -->
+<h2 id="corr"><span class="secnum">4</span>Correlated subqueries</h2>
+<p>A correlated subquery reads like a loop: "for each outer row, compute this". It is the most direct way to write per-row comparisons ("above <i>their</i> department's average", "the latest price <i>for this product</i>").</p>
+<ul>
+<li>Always alias both levels and qualify every column — an unqualified name binds to the <b>nearest</b> table that has it, which can silently compare a table with itself.</li>
+<li>Correlated <code>ORDER BY … LIMIT 1</code> is the portable "latest row per key" lookup; LATERAL (Tier 2) returns several columns from it at once.</li>
+<li>Most correlated subqueries have an equivalent <b>pre-aggregate + join</b> or <b>window function</b> (Tier 4). Know both: interviewers often ask for the other version.</li>
+</ul>
+<div data-id="t3-above-avg"></div>
+<h3 class="group-h" id="g-corr">Problems · correlated subqueries</h3>
+<div data-group="t3:corr"></div>
+
+<!-- ============================================================== 5 -->
+<h2 id="cte"><span class="secnum">5</span>CTEs (WITH)</h2>
+<pre class="sql">
+WITH step1 AS (                 -- each CTE is a named query …
+  SELECT …
+),
+step2 AS (                      -- … that may read the CTEs defined before it
+  SELECT … FROM step1 …
+)
+SELECT … FROM step2 JOIN step1 …;   -- the main query can read all of them
+</pre>
+<ul>
+<li>A CTE exists only for its one statement. Several CTEs are separated by commas, with a single <code>WITH</code>.</li>
+<li>Column names: from the CTE's SELECT list, or declared: <code>WITH cats(category) AS (VALUES …)</code>.</li>
+<li>CTEs make a query <b>debuggable</b>: run the CTEs one by one (the Pipeline tab does exactly that). In an interview, writing the steps as CTEs and narrating each is the clearest way to show your reasoning.</li>
+<li>A CTE can be referenced several times (a derived table cannot) — e.g. joining <code>monthly</code> to itself.</li>
+<li>PostgreSQL extra: CTEs can contain <code>INSERT/UPDATE/DELETE … RETURNING</code> ("data-modifying CTEs") — move rows between tables in one statement (Tier 0 used one).</li>
+</ul>
+<div class="callout dialect"><div class="callout-title">Materialization</div><p>PostgreSQL 12+ <b>inlines</b> a CTE referenced once (it is planned like a subquery) and <b>materializes</b> one referenced more than once. Override with <code>AS MATERIALIZED</code> / <code>AS NOT MATERIALIZED</code>. Before version 12, every CTE was an optimization fence. Other engines differ — see the problem below.</p></div>
+<h3 class="group-h" id="g-cte">Problems · CTEs</h3>
+<div data-group="t3:cte"></div>
+
+<!-- ============================================================== 6 -->
+<h2 id="recursive"><span class="secnum">6</span>Recursive CTEs</h2>
+<pre class="sql">
+WITH RECURSIVE r AS (
+  SELECT …                     -- anchor: runs once, gives round 0
+  UNION ALL
+  SELECT … FROM r JOIN …       -- recursive part: sees ONLY the previous round's rows
+  WHERE …                      -- stop condition (or the join runs out of matches)
+)
+SELECT … FROM r;
+</pre>
+<p>How it runs: the anchor's rows form round 0. The recursive part is run with <code>r</code> = the rows of the last round; whatever it returns is appended and becomes the next round. When a round returns nothing, recursion stops and <code>r</code> is all rounds together. (It is iteration, not true recursion.)</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Use</th><th>Anchor</th><th>Recursive step</th></tr>
+<tr><td>Hierarchy down (org chart)</td><td>the root(s)</td><td>children of the previous round: <code>e.manager_id = r.id</code></td></tr>
+<tr><td>Hierarchy up (chain of managers)</td><td>the starting node</td><td>parent of the previous round: <code>e.id = r.manager_id</code></td></tr>
+<tr><td>Series (dates, numbers)</td><td>the first value</td><td><code>value + step … WHERE value &lt; last</code></td></tr>
+<tr><td>Graph walk</td><td>edges out of the start</td><td>edges out of the last city, skipping cities on the path</td></tr>
+<tr><td>Bill of materials</td><td>direct components</td><td>children, multiplying quantities</td></tr>
+</table></div>
+<div class="callout trap"><div class="callout-title">Termination</div><ul>
+<li>Every recursive CTE needs a reason to stop: a WHERE bound, or data that runs out (a tree has leaves).</li>
+<li>Cyclic data (graphs, a "head is their own manager" row) loops forever. Track the path (<code>ARRAY[...]</code>, <code>&lt;&gt; ALL (path)</code>) or use PostgreSQL 14+'s <code>CYCLE col SET is_cycle USING path</code>.</li>
+<li>Add a depth column (<code>lvl + 1</code>) — useful for output, for the visualiser, and as an emergency brake (<code>WHERE lvl &lt; 50</code>).</li>
+<li>The anchor fixes the column types: cast there (<code>CAST(name AS text)</code>) if the recursive part produces wider values.</li>
+</ul></div>
+<div class="callout dialect"><div class="callout-title">Dialects</div><p>PostgreSQL 14+ also has <code>SEARCH DEPTH FIRST BY col SET ord</code> / <code>SEARCH BREADTH FIRST</code> for ordering. SQL Server: no RECURSIVE keyword, 100-level default limit (<code>OPTION (MAXRECURSION 0)</code>). Oracle: <code>CONNECT BY PRIOR</code> as well as recursive WITH. MySQL 8: <code>cte_max_recursion_depth</code> (default 1000).</p></div>
+<div data-id="t3-org-chart"></div>
+<h3 class="group-h" id="g-rec">Problems · recursive CTEs</h3>
+<div data-group="t3:rec"></div>
+
+<h2 id="cheat"><span class="secnum">✓</span>Tier 3 cheat sheet</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Situation</th><th>Reach for</th></tr>
+<tr><td>compare each row with one overall value</td><td>uncorrelated scalar subquery</td></tr>
+<tr><td>compare each row with a value of its own group</td><td>correlated subquery, or pre-aggregated CTE + join, or a window function</td></tr>
+<tr><td>"has at least one" / "has none"</td><td><code>EXISTS</code> / <code>NOT EXISTS</code></td></tr>
+<tr><td>"exactly one row with NULL if missing"</td><td>wrap in a scalar subquery, or aggregate without GROUP BY</td></tr>
+<tr><td>top row(s) per group, ties included</td><td><code>(key, val) IN (SELECT key, MAX(val) … GROUP BY key)</code> (Tier 4: <code>RANK()</code>)</td></tr>
+<tr><td>multi-step logic</td><td>chained CTEs, one step each</td></tr>
+<tr><td>categories that must all appear</td><td>CTE of <code>VALUES</code> + LEFT JOIN</td></tr>
+<tr><td>unknown-depth hierarchy, series, graph</td><td><code>WITH RECURSIVE</code> (+ path array on cyclic data)</td></tr>
+<tr><td>"more than one row returned by a subquery used as an expression"</td><td>the scalar subquery isn't unique: aggregate, LIMIT 1, or use IN</td></tr>
+</table></div>
+
+<p class="foot">SQL Notes · Tier 3. Every query on this page is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against its expected output before publishing. Problems are described in our own words; links go to the original sites.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=2"></script>
+<script src="assets/js/site.js?v=2"></script>
+<script src="assets/js/engine.js?v=2"></script>
+<script src="assets/js/viz.js?v=2"></script>
+<script src="assets/data/t3.js?v=2"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

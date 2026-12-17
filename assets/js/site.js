@@ -1,0 +1,319 @@
+// site.js — top bar, "On this page" sidebar, SQL highlighting, problem cards.
+//
+// Data files call SQ.add({...}) once per problem / worked example. Fields:
+//   id, group ('t1:nulls'), title, level ('easy'|'medium'|'hard'), example (true = worked example)
+//   links {lc: {n, slug}, dl: 'url', ss: 'url', other: [{label, url}]}
+//   prompt (html), idea (html)
+//   schema (CREATE TABLE …), data (INSERT …)      — editable together in the page
+//   sql (String.raw, each line ends with "--> explanation")
+//   expected (pipe table "a | b\n1 | x"), ordered (bool; default: true iff the query ends in ORDER BY)
+//   stages [{name, sql, note, after?, lines?: [from, to], hl?: [cols]}]  — when automatic stages are not possible
+//   pipeline: false  — no pipeline tab (rare; must say why in the idea)
+//   nulls {from, exprs: [..], show?, note}  — NULL tab with live truth values
+//   wrong [{sql, why, error? (regex) | expected?}]  — mistakes that PostgreSQL actually rejects / gets wrong
+//   mistakes [html], dialects [html], tryit [{q, sql?, expected?, hint?}], perf (html)
+//   checks [{label, sql, expected}]  — extra queries verify.js runs (demos used in the notes)
+(function () {
+  'use strict';
+  const SQ = window.SQ = window.SQ || {};
+  SQ.items = SQ.items || [];
+  SQ.byId = SQ.byId || {};
+  SQ.add = def => { SQ.items.push(def); SQ.byId[def.id] = def; };
+  const esc = SQ.esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const PAGES = [
+    { href: 'index.html', label: 'Home' },
+    { href: 't0-foundations.html', label: '0 · Foundations' },
+    { href: 't1-core.html', label: '1 · Core & traps' },
+    { href: '#', label: '2 · Joins', soon: true },
+    { href: '#', label: '3 · Subqueries & CTEs', soon: true },
+    { href: '#', label: '4 · Windows', soon: true },
+    { href: '#', label: '5 · Patterns', soon: true },
+    { href: '#', label: '6 · Performance', soon: true },
+    { href: '#', label: '7 · Internals', soon: true },
+    { href: '#', label: '8 · Modeling', soon: true },
+    { href: '#', label: 'Dialects', soon: true },
+    { href: '#', label: 'Playbook', soon: true },
+    { href: '#', label: 'Practice', soon: true },
+  ];
+  SQ.PAGES = PAGES;
+
+  // ---------------------------------------------------------------- highlighting
+  const KW = new Set(('SELECT FROM WHERE GROUP BY HAVING ORDER LIMIT OFFSET FETCH FIRST NEXT ROWS ROW ONLY TIES JOIN INNER LEFT RIGHT FULL OUTER CROSS NATURAL LATERAL ON USING AS ' +
+    'AND OR NOT IN IS NULL LIKE ILIKE SIMILAR BETWEEN EXISTS ANY ALL SOME DISTINCT CASE WHEN THEN ELSE END UNION INTERSECT EXCEPT WITH RECURSIVE MATERIALIZED ' +
+    'INSERT INTO VALUES UPDATE SET DELETE RETURNING MERGE MATCHED CONFLICT DO NOTHING CREATE TABLE VIEW INDEX DROP ALTER ADD COLUMN CONSTRAINT PRIMARY KEY FOREIGN REFERENCES ' +
+    'UNIQUE CHECK DEFAULT CASCADE TRUNCATE BEGIN COMMIT ROLLBACK OVER PARTITION WINDOW RANGE GROUPS PRECEDING FOLLOWING CURRENT UNBOUNDED EXCLUDE FILTER WITHIN ' +
+    'ASC DESC NULLS LAST ROLLUP CUBE GROUPING SETS IF TEMP TEMPORARY EXPLAIN ANALYZE CAST INTERVAL ESCAPE COLLATE GENERATED ALWAYS IDENTITY SCHEMA SEARCH TO FOR OF TABLESAMPLE').split(' '));
+  const LIT = new Set(['NULL', 'TRUE', 'FALSE', 'UNKNOWN']);
+  const TY = new Set(('INT INTEGER BIGINT SMALLINT SERIAL BIGSERIAL NUMERIC DECIMAL REAL FLOAT DOUBLE PRECISION TEXT VARCHAR CHAR CHARACTER VARYING BOOLEAN BOOL DATE TIME TIMESTAMP TIMESTAMPTZ ' +
+    'JSON JSONB UUID BYTEA MONEY INT4 INT8 FLOAT8').split(' '));
+  SQ.hl = function (code) {
+    const toks = SQC.tokenize(code);
+    return toks.map((t, i) => {
+      const v = esc(t.v);
+      if (t.t === 'com') return '<span class="tk-com">' + v + '</span>';
+      if (t.t === 'str') return '<span class="tk-str">' + v + '</span>';
+      if (t.t === 'num') return '<span class="tk-num">' + v + '</span>';
+      if (t.t === 'word') {
+        const u = t.v.toUpperCase();
+        let k = i + 1; while (toks[k] && toks[k].t === 'ws') k++;
+        if (LIT.has(u)) return '<span class="tk-null">' + v + '</span>';
+        if (TY.has(u)) return '<span class="tk-ty">' + v + '</span>';
+        if (toks[k] && toks[k].t === '(' && !KW.has(u)) return '<span class="tk-fn">' + v + '</span>';
+        if (KW.has(u)) return '<span class="tk-kw">' + v + '</span>';
+        if (toks[k] && toks[k].t === '(') return '<span class="tk-fn">' + v + '</span>';
+      }
+      return v;
+    }).join('');
+  };
+  // Highlight every <pre class="sql"> / <code class="sql"> written in the HTML notes.
+  function hlStatic(root) {
+    root.querySelectorAll('pre.sql, code.sql').forEach(el => {
+      if (el.dataset.hl) return;
+      el.dataset.hl = 1;
+      const txt = el.textContent.replace(/^\n/, '').replace(/\s+$/, '');
+      el.innerHTML = SQ.hl(txt);
+      if (el.tagName === 'PRE') el.classList.add('codeblock');
+    });
+  }
+
+  // ---------------------------------------------------------------- result tables
+  // opts: {keep, grp, gkey, hl (bool per col), cur (row idx), maxRows, cls(i) → extra row class, cellCls(i, j)}
+  SQ.table = function (res, opts = {}) {
+    if (!res || !res.cols) return '';
+    if (!res.cols.length) return `<div class="rt-empty">${res.affected != null ? 'Statement ran — ' + res.affected + ' row(s) affected, no result set.' : 'no columns'}</div>`;
+    const hl = opts.hl || [];
+    const grouped = !!opts.grp;
+    let h = '<div class="rt-wrap"><table class="rt"><thead><tr>';
+    if (grouped) h += '<th>group</th>';
+    h += res.cols.map((c, j) => `<th class="${hl[j] ? 'new' : ''}">${esc(c)}</th>`).join('');
+    if (opts.keep) h += '<th></th>';
+    h += '</tr></thead><tbody>';
+    if (!res.rows.length) h += `<tr><td colspan="${res.cols.length + (grouped ? 1 : 0) + (opts.keep ? 1 : 0)}" class="null">(no rows)</td></tr>`;
+    res.rows.forEach((r, i) => {
+      const k = opts.keep ? opts.keep[i] : null;
+      let cls = k === 'false' || k === 'dup' || k === 'offset' ? 'gone' : k === 'unknown' ? 'unk' : '';
+      if (opts.cur === i) cls += ' cur';
+      if (opts.cls) cls += ' ' + (opts.cls(i) || '');
+      let style = '';
+      if (grouped) { const g = (opts.grp[i] - 1) % 8; style = ` style="background:var(--g${g});box-shadow:inset 4px 0 0 var(--gb${g})"`; }
+      h += `<tr class="${cls}"${style} data-i="${i}">`;
+      if (grouped) h += `<td class="gk">${i === 0 || opts.grp[i] !== opts.grp[i - 1] ? esc(opts.gkey ? opts.gkey[i] : opts.grp[i]) : ''}</td>`;
+      h += r.map((v, j) => `<td class="${v === null ? 'null' : ''}${hl[j] ? ' new' : ''}${opts.cellCls ? ' ' + (opts.cellCls(i, j, v) || '') : ''}">${v === null ? 'NULL' : esc(v)}</td>`).join('');
+      if (opts.keep) {
+        const lab = { keep: ['✓', 'ok'], false: ['✗ removed', ''], unknown: ['✗ NULL → removed', ''], dup: ['✗ duplicate', ''], offset: ['✗ skipped by OFFSET', ''] }[k] || [k, ''];
+        h += `<td class="why ${lab[1]}">${lab[0]}</td>`;
+      }
+      h += '</tr>';
+    });
+    return h + '</tbody></table></div>';
+  };
+  SQ.errHTML = e => `<div class="err">ERROR: ${esc(e && e.message || e)}</div>`;
+
+  // ---------------------------------------------------------------- cards
+  function linksHTML(p) {
+    const L = p.links || {}; const out = [];
+    if (L.lc) out.push(`<a href="https://leetcode.com/problems/${L.lc.slug}/" target="_blank" rel="noopener">LeetCode ${L.lc.n} ↗</a>`);
+    if (L.dl) out.push(`<a href="${esc(L.dl)}" target="_blank" rel="noopener">DataLemur ↗</a>`);
+    if (L.ss) out.push(`<a href="${esc(L.ss)}" target="_blank" rel="noopener">StrataScratch ↗</a>`);
+    (L.other || []).forEach(o => out.push(`<a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.label)} ↗</a>`));
+    return out.length ? `<div class="links">${out.join('')}</div>` : '';
+  }
+  function pills(p) {
+    let h = '';
+    if (p.example) h += '<span class="pill ex">worked example</span>';
+    if (p.level) h += `<span class="pill ${p.level}">${p.level}</span>`;
+    if (p.links && p.links.lc) h += `<span class="pill lc">LC ${p.links.lc.n}</span>`;
+    if (p.links && p.links.dl) h += '<span class="pill dl">DataLemur</span>';
+    return h;
+  }
+  const doneKey = id => 'sqlnote:done:' + id;
+
+  function cardHTML(p, no) {
+    const done = localStorage.getItem(doneKey(p.id)) === '1';
+    return `<div class="prob${done ? ' solved' : ''}" id="p-${esc(p.id)}" data-pid="${esc(p.id)}">
+      <div class="prob-head"><span class="pno">${esc(no)}</span><span class="ptitle">${esc(p.title)}</span>
+      <span class="ptags">${pills(p)}</span>
+      <label class="done-box" title="Mark as solved"><input type="checkbox"${done ? ' checked' : ''}> done</label><span class="chev">▶</span></div>
+      <div class="prob-body"></div></div>`;
+  }
+
+  function bodyHTML(p) {
+    const lines = SQC.splitNotes(p.sql);
+    const exp = SQC.parseExpected(p.expected);
+    let h = '';
+    h += `<div class="sec-h">Problem</div>${p.prompt}${linksHTML(p)}`;
+    h += `<div class="sec-h">Schema &amp; sample data</div><pre class="codeblock">${SQ.hl(p.schema.trim())}</pre><div class="schema-tables" data-role="samples"><span class="loading">Loading the tables from PostgreSQL…</span></div>`;
+    h += `<div class="sec-h">How to think about it</div><div class="callout idea"><div class="callout-title">Pattern &amp; trick</div>${p.idea}</div>`;
+    h += `<div class="sec-h">Solution</div><pre class="codeblock"><button class="copy" data-role="copy">copy</button>${SQ.hl(SQC.cleanCode(p.sql))}</pre>`;
+    h += `<div class="sec-h">Every line explained</div><div class="table-scroll"><table class="tbl explained"><tbody>${lines.filter(l => l.code.trim()).map(l => `<tr><td>${l.n}</td><td>${SQ.hl(l.code)}</td><td>${l.note}</td></tr>`).join('')}</tbody></table></div>`;
+    h += `<div class="sec-h">Run it clause by clause</div><div data-role="viz"></div>`;
+    if (exp) h += `<div class="sec-h">Expected output</div>${SQ.table(exp)}<div class="rt-cap">${exp.rows.length} row(s)${(p.ordered !== undefined ? p.ordered : SQC.endsWithOrderBy(p.sql)) ? ' · order matters' : ' · any row order is accepted'}</div>`;
+    if ((p.mistakes && p.mistakes.length) || (p.wrong && p.wrong.length)) {
+      h += `<div class="sec-h">Common mistakes</div><ul class="mistakes">${(p.mistakes || []).map(m => `<li>${m}</li>`).join('')}</ul>`;
+      (p.wrong || []).forEach((w, i) => {
+        h += `<div class="callout trap"><div class="callout-title">Wrong query ${p.wrong.length > 1 ? i + 1 : ''}</div><pre class="codeblock">${SQ.hl(w.sql.trim())}</pre><p>${w.why}</p>
+        <button class="btn sm" data-role="wrong" data-i="${i}">▶ Run it on PostgreSQL</button><div data-role="wrong-out-${i}"></div></div>`;
+      });
+    }
+    if (p.dialects && p.dialects.length) h += `<div class="sec-h">Dialect notes</div><div class="callout dialect"><div class="callout-title">Other databases</div><ul class="dialects">${p.dialects.map(m => `<li>${m}</li>`).join('')}</ul></div>`;
+    if (p.tryit && p.tryit.length) {
+      h += `<div class="sec-h">Try it yourself</div>`;
+      p.tryit.forEach((t, i) => {
+        h += `<div class="tryit"><div class="q">${i + 1}. ${t.q}</div>`;
+        if (t.sql) h += `<textarea class="ed" data-role="try-ed-${i}" spellcheck="false" style="min-height:90px" placeholder="Write your query here…"></textarea>
+          <div class="ed-row"><button class="btn sm primary" data-role="try-run" data-i="${i}">Check my answer</button>${t.hint ? `<details><summary>Hint</summary>${t.hint}</details>` : ''}</div><div data-role="try-out-${i}"></div>
+          <details><summary>Show an answer</summary><pre class="codeblock">${SQ.hl(SQC.cleanCode(t.sql))}</pre></details>`;
+        else if (t.hint) h += `<details><summary>Hint / answer</summary>${t.hint}</details>`;
+        h += `</div>`;
+      });
+    }
+    if (p.perf) h += `<div class="sec-h">Performance note</div><div class="perf">${p.perf}</div>`;
+    return h;
+  }
+
+  // A card's live state: editable setup + query shared by every tab.
+  function makeCard(p, el) {
+    const card = { p, el, setup: (p.schema || '').trim() + '\n\n' + (p.data || '').trim(), sql: SQC.cleanCode(p.sql).trim(), origSql: p.sql, schemaName: 'p_' + p.id.replace(/\W/g, '_') };
+    card.run = SQ.engine.runner(card);
+    return card;
+  }
+
+  function fillSamples(card) {
+    const host = card.el.querySelector('[data-role=samples]');
+    const tables = SQC.tablesIn(card.setup);
+    if (!tables.length) { host.innerHTML = '<span class="muted small">(no tables)</span>'; return; }
+    Promise.all(tables.map(t => card.run(`SELECT * FROM ${t}`).then(r => [t, r]).catch(e => [t, e]))).then(list => {
+      host.innerHTML = list.map(([t, r]) => `<div class="st"><div class="st-name">${esc(t)}</div>${r instanceof Error ? SQ.errHTML(r) : SQ.table(r)}</div>`).join('');
+    });
+  }
+  SQ.fillSamples = fillSamples;
+
+  function openCard(el, scroll, lazy) {
+    const p = SQ.byId[el.dataset.pid];
+    const body = el.querySelector('.prob-body');
+    el.classList.add('open');
+    if (!el._card) {
+      body.innerHTML = bodyHTML(p);
+      const card = el._card = makeCard(p, el);
+      wireBody(card);
+      fillSamples(card);
+      SQ.viz(body.querySelector('[data-role=viz]'), card, { lazy: !!lazy });
+    }
+    if (scroll) el.scrollIntoView({ block: 'start' });
+  }
+  SQ.openCard = openCard;
+
+  function wireBody(card) {
+    const { p, el } = card;
+    el.addEventListener('click', e => {
+      const b = e.target.closest('[data-role]'); if (!b) return;
+      const role = b.dataset.role;
+      if (role === 'copy') { navigator.clipboard && navigator.clipboard.writeText(SQC.cleanCode(p.sql)); b.textContent = 'copied'; setTimeout(() => b.textContent = 'copy', 1200); }
+      if (role === 'wrong') {
+        const w = p.wrong[+b.dataset.i], out = el.querySelector(`[data-role=wrong-out-${b.dataset.i}]`);
+        out.innerHTML = '<span class="loading">running…</span>';
+        card.run(w.sql, { after: !!w.after }).then(r => {
+          const exp = SQC.parseExpected(p.expected);
+          const c = exp ? SQC.compare(r, exp, SQC.endsWithOrderBy(w.sql)) : null;
+          out.innerHTML = `<div class="rt-cap">PostgreSQL returned ${r.rows.length} row(s)${c && !c.ok ? ' — <b class="bad-msg">not the expected answer</b>' : ''}:</div>` + SQ.table(r);
+        }).catch(err => { out.innerHTML = SQ.errHTML(err); });
+      }
+      if (role === 'try-run') {
+        const i = +b.dataset.i, t = p.tryit[i];
+        const sql = el.querySelector(`[data-role=try-ed-${i}]`).value, out = el.querySelector(`[data-role=try-out-${i}]`);
+        if (!sql.trim()) { out.innerHTML = '<span class="muted small">Write a query first.</span>'; return; }
+        out.innerHTML = '<span class="loading">running…</span>';
+        card.run(sql).then(r => { out.innerHTML = SQ.diffHTML(r, SQC.parseExpected(t.expected), t.ordered !== undefined ? t.ordered : SQC.endsWithOrderBy(t.sql)); })
+          .catch(err => { out.innerHTML = SQ.errHTML(err); });
+      }
+    });
+  }
+
+  // Result vs expected, with a row diff.
+  SQ.diffHTML = function (r, exp, ordered) {
+    if (!exp) return SQ.table(r);
+    const c = SQC.compare(r, exp, ordered);
+    if (c.ok) return `<div class="diff-ok">✓ Correct — matches the expected ${exp.rows.length} row(s)${ordered ? ' in the right order' : ''}.</div>` + SQ.table(r);
+    let h = `<div class="diff-bad">✗ Not yet. ${c.msg ? SQ.esc(c.msg) + '. ' : ''}${c.missing.length} row(s) missing, ${c.extra.length} unexpected row(s).</div>`;
+    const cols = c.colsOk ? exp.cols : r.cols;
+    const rows = [...c.missing.map(x => ['missing', x]), ...c.extra.map(x => ['extra', x])];
+    if (rows.length) h += `<div class="rt-cap">Row diff (red = expected but missing, yellow = in your result but not expected):</div>` +
+      SQ.table({ cols: ['', ...cols], rows: rows.map(([t, x]) => [t === 'missing' ? '− missing' : '+ extra', ...x]) }, { cls: i => rows[i][0] === 'missing' ? 'miss' : 'extra' });
+    h += `<div class="rt-cap">Your full result (${r.rows.length} rows):</div>` + SQ.table(r);
+    return h;
+  };
+
+  // ---------------------------------------------------------------- page boot
+  function renderLists() {
+    const pageNo = { n: 0 };
+    document.querySelectorAll('[data-group], [data-id]').forEach(host => {
+      let list;
+      if (host.dataset.id) list = [SQ.byId[host.dataset.id]].filter(Boolean);
+      else list = SQ.items.filter(p => p.group === host.dataset.group);
+      host.classList.add(host.dataset.id ? 'example-wrap' : 'plist');
+      host.innerHTML = list.map(p => cardHTML(p, host.dataset.id ? 'EX' : (host.dataset.prefix || '') + (++pageNo.n))).join('');
+      if (host.dataset.id && host.dataset.open !== 'false') host.querySelectorAll('.prob').forEach(el => openCard(el, false, true));
+      host.dataset.count = list.length;
+    });
+    document.addEventListener('click', e => {
+      const head = e.target.closest('.prob-head'); if (!head) return;
+      if (e.target.closest('.done-box')) return;
+      const el = head.parentElement;
+      if (el.classList.contains('open')) el.classList.remove('open'); else openCard(el);
+    });
+    document.addEventListener('change', e => {
+      const cb = e.target.closest('.done-box input'); if (!cb) return;
+      const el = cb.closest('.prob');
+      localStorage.setItem(doneKey(el.dataset.pid), cb.checked ? '1' : '0');
+      el.classList.toggle('solved', cb.checked);
+    });
+  }
+
+  function topbar() {
+    const here = location.pathname.split('/').pop() || 'index.html';
+    const top = document.querySelector('header.top');
+    if (!top) return;
+    top.innerHTML = `<a class="brand" href="index.html"><span class="logo">SQL</span><span class="bt">SQL Notes</span></a>
+      <nav class="nav">${PAGES.map(p => `<a href="${p.href}" class="${p.href === here ? 'on' : ''}${p.soon ? ' soon' : ''}" ${p.soon ? 'aria-disabled="true" tabindex="-1"' : ''}>${esc(p.label)}${p.soon ? '<span class="sr"> (coming soon)</span>' : ''}</a>`).join('')}</nav>
+      <button class="tocbtn" type="button">☰ Contents</button>`;
+    top.querySelector('.tocbtn').addEventListener('click', () => document.body.classList.toggle('toc-open'));
+    const on = top.querySelector('.nav a.on'); if (on) on.scrollIntoView({ inline: 'center', block: 'nearest' });
+  }
+
+  function toc() {
+    const aside = document.querySelector('aside.toc'); if (!aside) return;
+    const heads = [...document.querySelectorAll('main h2[id], main h3.group-h[id]')];
+    if (!heads.length) { aside.remove(); return; }
+    aside.innerHTML = '<div class="toc-title">On this page</div>' + heads.map(h => {
+      const sub = h.tagName === 'H3';
+      let cnt = '';
+      if (sub) { const list = h.parentElement.querySelector(`[data-group][data-anchor="${h.id}"]`) || nextList(h); if (list) cnt = `<span class="cnt">${list.dataset.count}</span>`; }
+      const label = h.dataset.toc || [...h.childNodes].filter(n => !(n.classList && n.classList.contains('secnum'))).map(n => n.textContent).join('').trim();
+      return `<a href="#${h.id}" class="${sub ? 'sub' : ''}">${esc(label)}${cnt}</a>`;
+    }).join('');
+    aside.addEventListener('click', e => { if (e.target.closest('a')) document.body.classList.remove('toc-open'); });
+    const links = [...aside.querySelectorAll('a')];
+    const obs = new IntersectionObserver(entries => {
+      entries.forEach(en => { if (en.isIntersecting) { links.forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + en.target.id)); } });
+    }, { rootMargin: '-60px 0px -70% 0px' });
+    heads.forEach(h => obs.observe(h));
+  }
+  function nextList(h) { let n = h.nextElementSibling; while (n && !n.matches('[data-group]') && !n.matches('h2, h3')) n = n.nextElementSibling; return n && n.matches('[data-group]') ? n : null; }
+
+  SQ.boot = function () {
+    topbar();
+    hlStatic(document);
+    renderLists();
+    toc();
+    const fromHash = () => { const m = location.hash.match(/^#p-(.+)$/); if (m) { const el = document.getElementById('p-' + decodeURIComponent(m[1])); if (el) openCard(el, true); } };
+    fromHash();
+    window.addEventListener('hashchange', fromHash);
+    // progress for the index page
+    document.querySelectorAll('[data-progress]').forEach(el => {
+      const ids = SQ.items.filter(p => p.group.startsWith(el.dataset.progress + ':')).map(p => p.id);
+      const d = ids.filter(id => localStorage.getItem(doneKey(id)) === '1').length;
+      el.textContent = ids.length ? `${d} / ${ids.length} solved` : '';
+    });
+  };
+})();

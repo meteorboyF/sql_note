@@ -1,0 +1,549 @@
+// core.js — shared by the browser (window.SQC) and tools/verify.js (require).
+//
+// Holds everything that must behave identically in both places:
+//   * the SQL tokenizer and clause splitter (analyze)
+//   * the automatic logical-pipeline decomposition (pipeline): FROM → JOIN → WHERE →
+//     GROUP BY → HAVING → SELECT → DISTINCT → ORDER BY → LIMIT, each stage built as a
+//     real query that runs on PostgreSQL (PGlite)
+//   * the join-view and NULL-view query builders
+//   * result normalisation, the expected-output parser and the result comparer
+//   * the `-->` note parser for "every line explained"
+// Nothing here talks to a database directly: callers pass run(sql, opts) -> {cols, rows}.
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.SQC = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  // ------------------------------------------------------------------ tokenizer
+  const OPCH = '+-*/<>=~!@#%^&|`?:';
+  function tokenize(s) {
+    const out = []; let i = 0; const n = s.length;
+    const push = (t, st) => out.push({ t, v: s.slice(st, i), s: st, e: i });
+    while (i < n) {
+      const c = s[i], st = i;
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { while (i < n && /\s/.test(s[i])) i++; push('ws', st); continue; }
+      if (c === '-' && s[i + 1] === '-') { while (i < n && s[i] !== '\n') i++; push('com', st); continue; }
+      if (c === '/' && s[i + 1] === '*') { const j = s.indexOf('*/', i + 2); i = j < 0 ? n : j + 2; push('com', st); continue; }
+      if (c === "'") { i++; while (i < n) { if (s[i] === "'") { if (s[i + 1] === "'") { i += 2; continue; } i++; break; } i++; } push('str', st); continue; }
+      if (c === '"') { i++; while (i < n && s[i] !== '"') i++; i++; push('qid', st); continue; }
+      if (c === '$') {
+        const m = /^\$([A-Za-z_]\w*)?\$/.exec(s.slice(i));
+        if (m) { const tag = m[0]; const j = s.indexOf(tag, i + tag.length); i = j < 0 ? n : j + tag.length; push('str', st); continue; }
+      }
+      if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(s[i + 1] || ''))) {
+        const m = /^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i.exec(s.slice(i)); i += m[0].length; push('num', st); continue;
+      }
+      if (/[A-Za-z_À-￿]/.test(c)) { while (i < n && /[A-Za-z0-9_$À-￿]/.test(s[i])) i++; push('word', st); continue; }
+      if ('(),;.[]'.includes(c)) { i++; push(c, st); continue; }
+      if (OPCH.includes(c)) { while (i < n && OPCH.includes(s[i]) && !(s[i] === '-' && s[i + 1] === '-')) i++; push('op', st); continue; }
+      i++; push('other', st);
+    }
+    return out;
+  }
+
+  // Replace comments by spaces (same length, newlines kept) so offsets still line up.
+  function blankComments(s) {
+    return tokenize(s).map(t => t.t === 'com' ? t.v.replace(/[^\n]/g, ' ') : t.v).join('');
+  }
+
+  // Significant tokens with paren depth and upper-cased words.
+  function sigTokens(s) {
+    const sig = []; let d = 0;
+    for (const t of tokenize(s)) {
+      if (t.t === 'ws' || t.t === 'com') continue;
+      if (t.t === '(') { t.d = d++; } else if (t.t === ')') { t.d = --d; } else t.d = d;
+      if (t.t === 'word') t.u = t.v.toUpperCase();
+      sig.push(t);
+    }
+    return sig;
+  }
+
+  const AGG = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'STRING_AGG', 'ARRAY_AGG', 'BOOL_AND', 'BOOL_OR', 'EVERY', 'JSON_AGG', 'JSONB_AGG',
+    'JSON_OBJECT_AGG', 'JSONB_OBJECT_AGG', 'PERCENTILE_CONT', 'PERCENTILE_DISC', 'MODE', 'STDDEV', 'STDDEV_POP', 'STDDEV_SAMP', 'VARIANCE',
+    'VAR_POP', 'VAR_SAMP', 'CORR', 'COVAR_POP', 'COVAR_SAMP', 'BIT_AND', 'BIT_OR', 'XMLAGG', 'REGR_SLOPE', 'ANY_VALUE', 'GROUPING']);
+  const JOINMOD = new Set(['NATURAL', 'LEFT', 'RIGHT', 'FULL', 'INNER', 'CROSS', 'OUTER']);
+  const CLAUSE_STOP = new Set(['FROM', 'WHERE', 'GROUP', 'HAVING', 'WINDOW', 'ORDER', 'LIMIT', 'OFFSET', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'FOR']);
+
+  function matchParen(sig, i) { // sig[i] is '(' → index of matching ')'
+    const d = sig[i].d;
+    for (let j = i + 1; j < sig.length; j++) if (sig[j].t === ')' && sig[j].d === d) return j;
+    return sig.length - 1;
+  }
+
+  // Find aggregate / window calls in sig[a..b) at the outer query level (skips scalar subqueries).
+  function calls(sig, a, b) {
+    const res = { agg: [], win: [] };
+    for (let i = a; i < b; i++) {
+      const t = sig[i];
+      if (t.t === '(' && sig[i + 1] && sig[i + 1].u === 'SELECT') { i = matchParen(sig, i); continue; }
+      if (t.t === 'word' && sig[i + 1] && sig[i + 1].t === '(' && (AGG.has(t.u) || ['ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE', 'LAG', 'LEAD', 'FIRST_VALUE', 'LAST_VALUE', 'NTH_VALUE', 'PERCENT_RANK', 'CUME_DIST'].includes(t.u))) {
+        const close = matchParen(sig, i + 1);
+        let k = close + 1;
+        if (sig[k] && sig[k].u === 'WITHIN' && sig[k + 2] && sig[k + 2].t === '(') k = matchParen(sig, k + 2) + 1;
+        if (sig[k] && sig[k].u === 'FILTER' && sig[k + 1] && sig[k + 1].t === '(') k = matchParen(sig, k + 1) + 1;
+        const item = { name: t.u, s: t.s, e: sig[close].e };
+        if (sig[k] && sig[k].u === 'OVER') res.win.push(item); else if (AGG.has(t.u)) res.agg.push(item);
+      }
+    }
+    return res;
+  }
+
+  // Split sig[a..b) on depth-`d` commas → [[startIdx, endIdx), ...]
+  function splitCommas(sig, a, b, d) {
+    const parts = []; let st = a;
+    for (let i = a; i < b; i++) if (sig[i].t === ',' && sig[i].d === d) { parts.push([st, i]); st = i + 1; }
+    if (st < b) parts.push([st, b]);
+    return parts;
+  }
+
+  // ------------------------------------------------------------------ analyze
+  // Splits one SELECT statement into its clauses. Returns {kind, ...}.
+  //   kind 'select'  — usable for automatic stages
+  //   kind 'setop'   — top-level UNION/INTERSECT/EXCEPT (needs authored stages)
+  //   kind 'dml'     — INSERT/UPDATE/DELETE/MERGE/DDL
+  //   kind 'multi'   — several statements
+  function analyze(sql) {
+    const src = blankComments(sql);
+    let sig = sigTokens(src);
+    while (sig.length && sig[sig.length - 1].t === ';') sig.pop();
+    if (!sig.length) return { kind: 'empty' };
+    if (sig.some(t => t.t === ';' && t.d === 0)) return { kind: 'multi' };
+    let k = 0, withS = null;
+    if (sig[0].u === 'WITH') {
+      withS = sig[0].s;
+      k = 1;
+      while (k < sig.length && !(sig[k].d === 0 && ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'VALUES', 'TABLE'].includes(sig[k].u))) k++;
+      if (k >= sig.length) return { kind: 'other' };
+    }
+    const head = sig[k];
+    if (head.u !== 'SELECT') return { kind: head.u === 'INSERT' || head.u === 'UPDATE' || head.u === 'DELETE' || head.u === 'MERGE' ? 'dml' : 'other', stmt: head.u };
+    const a = { kind: 'select', src, sig, W: withS === null ? '' : src.slice(withS, head.s), withS, selS: head.s, clauses: {} };
+    // locate depth-0 clause keywords
+    const marks = [{ name: 'SELECT', i: k, s: head.s }];
+    for (let i = k + 1; i < sig.length; i++) {
+      const t = sig[i]; if (t.d !== 0 || t.t !== 'word') continue;
+      if (t.u === 'FROM') { // skip IS [NOT] DISTINCT FROM
+        if (sig[i - 1] && sig[i - 1].u === 'DISTINCT' && sig[i - 2] && (sig[i - 2].u === 'IS' || sig[i - 2].u === 'NOT')) continue;
+        marks.push({ name: 'FROM', i, s: t.s });
+      } else if (t.u === 'WHERE' || t.u === 'HAVING' || t.u === 'WINDOW' || t.u === 'LIMIT' || t.u === 'OFFSET' || t.u === 'FETCH') marks.push({ name: t.u, i, s: t.s });
+      else if ((t.u === 'GROUP' || t.u === 'ORDER') && sig[i + 1] && sig[i + 1].u === 'BY') marks.push({ name: t.u === 'GROUP' ? 'GROUP BY' : 'ORDER BY', i, s: t.s, kwLen: 2 });
+      else if (t.u === 'UNION' || t.u === 'INTERSECT' || t.u === 'EXCEPT') return { kind: 'setop', op: t.u };
+      else if (t.u === 'FOR') return { kind: 'other' };
+    }
+    marks.forEach((m, j) => {
+      const next = marks[j + 1];
+      const bi = m.i + (m.kwLen || 1);
+      const ei = next ? next.i : sig.length;
+      const bodyS = sig[bi] ? sig[bi].s : src.length;
+      const bodyE = ei > bi ? sig[ei - 1].e : bodyS;
+      a.clauses[m.name] = { s: m.s, e: bodyE, bi, ei, text: src.slice(bodyS, bodyE).trim() };
+    });
+    const sel = a.clauses.SELECT;
+    // DISTINCT / DISTINCT ON
+    let si = sel.bi;
+    if (sig[si] && sig[si].u === 'DISTINCT') {
+      if (sig[si + 1] && sig[si + 1].u === 'ON') { const c = matchParen(sig, si + 2); a.distinctOn = src.slice(sig[si + 2].s, sig[c].e); si = c + 1; }
+      else { a.distinct = true; si++; }
+    } else if (sig[si] && sig[si].u === 'ALL') si++;
+    a.selectList = splitCommas(sig, si, sel.ei, 0).map(([x, y]) => item(sig, src, x, y));
+    a.selectText = sig[si] ? src.slice(sig[si].s, sig[sel.ei - 1].e).trim() : '*';
+    const sc = calls(sig, si, sel.ei);
+    a.windows = sc.win; a.aggs = sc.agg;
+    if (a.clauses.HAVING) a.aggs = a.aggs.concat(calls(sig, a.clauses.HAVING.bi, a.clauses.HAVING.ei).agg);
+    // FROM and joins
+    const fr = a.clauses.FROM;
+    if (fr) {
+      a.from = fr.text;
+      const joinIdx = [];
+      for (let i = fr.bi; i < fr.ei; i++) {
+        if (sig[i].d !== 0) continue;
+        if (sig[i].t === ',') a.commaJoin = true;
+        if (sig[i].u === 'JOIN') { let st = i; while (st - 1 >= fr.bi && JOINMOD.has(sig[st - 1].u)) st--; joinIdx.push({ st, j: i }); }
+      }
+      a.joins = [];
+      a.firstItem = joinIdx.length ? src.slice(sig[fr.bi].s, sig[joinIdx[0].st - 1].e).trim() : a.from;
+      joinIdx.forEach((J, n) => {
+        const endI = n + 1 < joinIdx.length ? joinIdx[n + 1].st : fr.ei;
+        const mods = sig.slice(J.st, J.j).map(t => t.u).filter(u => u !== 'OUTER');
+        let type = mods.join(' ') || 'INNER';
+        let ri = J.j + 1, lateral = false;
+        if (sig[ri] && sig[ri].u === 'LATERAL') { lateral = true; ri++; }
+        let ci = endI;
+        for (let i = ri; i < endI; i++) if (sig[i].d === 0 && (sig[i].u === 'ON' || sig[i].u === 'USING')) { ci = i; break; }
+        const rel = src.slice(sig[ri].s, sig[ci - 1].e).trim();
+        const cond = ci < endI ? src.slice(sig[ci].s, sig[endI - 1].e).trim() : '';
+        a.joins.push({ type, lateral, natural: mods.includes('NATURAL'), rel, cond, text: src.slice(sig[J.st].s, sig[endI - 1].e).trim(),
+          s: sig[J.st].s, e: sig[endI - 1].e, upTo: src.slice(sig[fr.bi].s, sig[endI - 1].e).trim() });
+      });
+    }
+    if (a.clauses.WHERE) a.where = a.clauses.WHERE.text;
+    if (a.clauses['GROUP BY']) {
+      const g = a.clauses['GROUP BY'];
+      a.groupBy = g.text;
+      a.groupingSets = sig.slice(g.bi, g.ei).some(t => ['ROLLUP', 'CUBE', 'GROUPING'].includes(t.u));
+      a.groupItems = splitCommas(sig, g.bi, g.ei, 0).map(([x, y]) => src.slice(sig[x].s, sig[y - 1].e).trim());
+    }
+    if (a.clauses.HAVING) a.having = a.clauses.HAVING.text;
+    if (a.clauses.WINDOW) a.window = a.clauses.WINDOW.text;
+    if (a.clauses['ORDER BY']) a.orderBy = a.clauses['ORDER BY'].text;
+    const lim = a.clauses.LIMIT && a.clauses.LIMIT.text, off = a.clauses.OFFSET && a.clauses.OFFSET.text, fe = a.clauses.FETCH && a.clauses.FETCH.text;
+    if (lim) a.limit = /^\d+$/.test(lim) ? +lim : (lim.toUpperCase() === 'ALL' ? null : NaN);
+    if (off) { const m = /^(\d+)(\s+rows?)?$/i.exec(off); a.offset = m ? +m[1] : NaN; }
+    if (fe) { const m = /^(first|next)\s+(\d+)\s+rows?\s+only$/i.exec(fe); a.limit = m ? +m[2] : NaN; if (/ties/i.test(fe)) a.limit = NaN; }
+    a.limitText = [lim && 'LIMIT ' + lim, off && 'OFFSET ' + off, fe && 'FETCH ' + fe].filter(Boolean).join(' ');
+    return a;
+  }
+
+  function item(sig, src, x, y) {
+    const text = src.slice(sig[x].s, sig[y - 1].e).trim();
+    let expr = text, alias = null;
+    const last = sig[y - 1], prev = sig[y - 2];
+    if (y - x >= 3 && prev && prev.u === 'AS' && (last.t === 'word' || last.t === 'qid')) { alias = last.v; expr = src.slice(sig[x].s, prev.s).trim(); }
+    else if (y - x >= 2 && (last.t === 'word' || last.t === 'qid') && !KW_END.has(last.u) && prev && (prev.t === ')' || prev.t === 'word' || prev.t === 'qid' || prev.t === 'num' || prev.t === 'str') && !(prev.t === 'word' && KW_PRE.has(prev.u))) {
+      alias = last.v; expr = src.slice(sig[x].s, prev.e).trim();
+    }
+    let name = alias;
+    if (!name) { // output column name PostgreSQL would give
+      if (last.t === 'word' && (y - x === 1 || (prev && prev.t === '.'))) name = last.v.toLowerCase();
+      else if (last.t === 'qid' && (y - x === 1 || (prev && prev.t === '.'))) name = last.v;
+      else if (sig[x].t === 'word' && sig[x + 1] && sig[x + 1].t === '(') name = sig[x].v.toLowerCase();
+    }
+    if (name && name[0] === '"') name = name.slice(1, -1); else if (name && alias) name = name.toLowerCase();
+    return { text, expr, alias, name };
+  }
+  const KW_END = new Set(['END', 'NULL', 'TRUE', 'FALSE', 'ASC', 'DESC', 'FIRST', 'LAST']);
+  const KW_PRE = new Set(['CASE', 'WHEN', 'THEN', 'ELSE', 'AND', 'OR', 'NOT', 'IS', 'IN', 'DISTINCT', 'BETWEEN', 'LIKE', 'ILIKE']);
+
+  // ------------------------------------------------------------------ values
+  function fmtVal(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    if (typeof v === 'number') return Number.isInteger(v) ? String(v) : String(+v.toPrecision(15));
+    if (typeof v === 'bigint') return v.toString();
+    if (v instanceof Date) return isNaN(v) ? 'Invalid Date' : v.toISOString().replace('T', ' ').replace(/\.000Z$/, '').replace(/ 00:00:00$/, '');
+    if (Array.isArray(v)) return '{' + v.map(x => { const f = fmtVal(x); return f === null ? 'NULL' : (/[,{}\s"]/.test(f) ? JSON.stringify(f) : f); }).join(',') + '}';
+    if (typeof v === 'object') return JSON.stringify(v);
+    return String(v);
+  }
+  // PGlite exec/query results → {cols, rows (strings|null), types}
+  function toResult(results) {
+    const list = Array.isArray(results) ? results : [results];
+    let r = null;
+    for (const x of list) if (x && x.fields && x.fields.length) r = x;
+    if (!r) { const last = list[list.length - 1] || {}; return { cols: [], rows: [], affected: last.affectedRows || 0, nores: true }; }
+    return { cols: r.fields.map(f => f.name), types: r.fields.map(f => f.dataTypeID), rows: r.rows.map(row => (Array.isArray(row) ? row : r.fields.map(f => row[f.name])).map(fmtVal)) };
+  }
+  // PGlite parsers: keep dates/timestamps as the text PostgreSQL prints.
+  const PARSERS = { 1082: v => v, 1114: v => v, 1184: v => v, 1083: v => v, 1266: v => v };
+
+  // Expected output, written as a pipe table:  "name | total\nJoe | 3\nAmy | NULL"
+  function parseExpected(text) {
+    if (!text) return null;
+    const lines = text.replace(/^\s*\n/, '').replace(/\n\s*$/, '').split('\n').map(l => l.trim()).filter(l => l !== '');
+    const cell = c => { c = c.trim(); return c === 'NULL' ? null : c === "''" ? '' : c; };
+    const cols = lines[0].split('|').map(c => c.trim());
+    return { cols, rows: lines.slice(1).map(l => { const cs = l.split('|').map(cell); return cs; }) };
+  }
+  const key = row => JSON.stringify(row);
+  // Compare an actual result with the expected one. Order matters only when `ordered`.
+  function compare(actual, expected, ordered) {
+    const res = { ok: true, missing: [], extra: [], colsOk: true, msg: '' };
+    if (!expected) { res.ok = false; res.msg = 'no expected output'; return res; }
+    if (actual.cols.length !== expected.cols.length) { res.ok = false; res.colsOk = false; res.msg = `expected ${expected.cols.length} column(s) (${expected.cols.join(', ')}), got ${actual.cols.length} (${actual.cols.join(', ')})`; }
+    if (ordered) {
+      const n = Math.max(actual.rows.length, expected.rows.length);
+      for (let i = 0; i < n; i++) {
+        const a = actual.rows[i], e = expected.rows[i];
+        if (!a) { res.missing.push(e); continue; }
+        if (!e) { res.extra.push(a); continue; }
+        if (key(a) !== key(e)) { res.missing.push(e); res.extra.push(a); res.orderIssue = true; }
+      }
+    } else {
+      const bag = new Map();
+      for (const e of expected.rows) bag.set(key(e), (bag.get(key(e)) || 0) + 1);
+      for (const a of actual.rows) { const k = key(a); if (bag.get(k)) bag.set(k, bag.get(k) - 1); else res.extra.push(a); }
+      for (const [k, c] of bag) for (let i = 0; i < c; i++) res.missing.push(JSON.parse(k));
+    }
+    if (res.missing.length || res.extra.length) res.ok = false;
+    if (ordered && res.orderIssue) {
+      const s = r => r.map(key).sort().join('\n');
+      if (s(actual.rows) === s(expected.rows)) res.msg = 'right rows, wrong order (this problem needs ORDER BY)';
+    }
+    return res;
+  }
+  function endsWithOrderBy(sql) { const a = analyze(sql); return !!(a.kind === 'select' && a.orderBy); }
+
+  // ------------------------------------------------------------------ notes
+  // Each code line may end with  "--> explanation". Returns [{n, code, note, auto}]
+  function splitNotes(sql) {
+    const lines = sql.replace(/^\s*\n/, '').replace(/\s+$/, '').split('\n');
+    const ind = Math.min(...lines.filter(l => l.trim()).map(l => l.match(/^ */)[0].length));
+    return lines.map((l, i) => {
+      const j = l.indexOf('-->');
+      let code = (j >= 0 ? l.slice(0, j) : l).replace(/\s+$/, '').slice(ind);
+      const note = j >= 0 ? l.slice(j + 3).trim() : '';
+      let auto = null;
+      if (!note) {
+        const c = code.trim();
+        if (c === '') auto = '';
+        else if (/^[)\];,]+$/.test(c)) auto = c.startsWith(')') ? 'Closes the bracket opened above.' : 'Ends the statement.';
+      }
+      return { n: i + 1, code, note: note || auto || '', auto: auto !== null && !note, missing: !note && auto === null };
+    });
+  }
+  function cleanCode(sql) { return splitNotes(sql).map(l => l.code).join('\n'); }
+  function lineOf(sql, off) { // 1-based line in the (leading-blank-trimmed) source
+    const lead = sql.match(/^\s*\n/); const base = lead ? lead[0].length : 0;
+    let n = 1; for (let i = base; i < off && i < sql.length; i++) if (sql[i] === '\n') n++;
+    return n;
+  }
+
+  // ------------------------------------------------------------------ setup
+  function setupSQL(schemaName, setup) {
+    return `DROP SCHEMA IF EXISTS ${schemaName} CASCADE; CREATE SCHEMA ${schemaName}; SET search_path TO ${schemaName}, public;\n${setup || ''}`;
+  }
+  function tablesIn(setup) {
+    const out = []; const re = /create\s+(?:temp(?:orary)?\s+)?table\s+(?:if\s+not\s+exists\s+)?("?[\w.]+"?)/gi; let m;
+    while ((m = re.exec(blankComments(setup || '')))) if (!out.includes(m[1])) out.push(m[1]);
+    return out;
+  }
+
+  // ------------------------------------------------------------------ pipeline
+  const KEEP = { keep: 1, false: 1, unknown: 1 };
+  const kc = p => `CASE WHEN (${p}) THEN 'keep' WHEN NOT (${p}) THEN 'false' ELSE 'unknown' END`;
+  const short = (s, n = 70) => { s = s.replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+  const plural = (n, w, ws) => n + ' ' + (n === 1 ? w : (ws || w + 's'));
+
+  // Pull the special marker columns (_keep, _grp, _key) out of a result.
+  function extract(res) {
+    const out = { cols: [], rows: [], keep: null, grp: null, gkey: null };
+    const idx = { _keep: res.cols.indexOf('_keep'), _grp: res.cols.indexOf('_grp'), _key: res.cols.indexOf('_key') };
+    const skip = new Set(Object.values(idx).filter(i => i >= 0));
+    out.cols = res.cols.filter((c, i) => !skip.has(i));
+    out.rows = res.rows.map(r => r.filter((c, i) => !skip.has(i)));
+    if (idx._keep >= 0) out.keep = res.rows.map(r => { const v = r[idx._keep]; return v === 'true' ? 'keep' : v === 'false' ? 'false' : v === null ? 'unknown' : v; });
+    if (idx._grp >= 0) out.grp = res.rows.map(r => +r[idx._grp]);
+    if (idx._key >= 0) out.gkey = res.rows.map(r => r[idx._key]);
+    return out;
+  }
+
+  // Build and run every stage. run(sql, {after}) must rebuild the problem's tables first.
+  async function pipeline(p, sql, run) {
+    if (p.stages) return authoredStages(p, sql, run);
+    const a = analyze(sql);
+    if (a.kind !== 'select') {
+      return { unsupported: a.kind === 'setop' ? `This query uses ${a.op} at the top level, which cannot be split into stages automatically.` :
+        a.kind === 'dml' ? 'This is a data-changing statement; it has no SELECT pipeline.' : 'This statement cannot be split into stages automatically.', stages: [] };
+    }
+    const W = a.W, stages = [];
+    const lines = (s, e) => [lineOf(sql, s), lineOf(sql, e)];
+    const add = async (st) => {
+      const raw = await run(st.sql);
+      Object.assign(st, extract(raw));
+      st.prev = stages.length ? stages[stages.length - 1] : null;
+      if (st.prev && st.hlNew !== false) st.hl = st.cols.map(c => !st.prev.cols.includes(c));
+      stages.push(st);
+      return st;
+    };
+    const live = st => st.keep ? st.keep.filter(k => k === 'keep').length : st.rows.length;
+    if (!a.from) {
+      const st = await add({ key: 'select', name: 'SELECT', sql: sql, range: lines(a.clauses.SELECT.s, a.clauses.SELECT.e) });
+      st.note = `There is no FROM, so SELECT evaluates its expressions once and returns a single row.`;
+      return { stages, final: st };
+    }
+    const fromC = a.clauses.FROM;
+    // 1. FROM
+    {
+      const st = await add({ key: 'from', name: 'FROM', sql: `${W}SELECT * FROM ${a.firstItem}`, range: lines(fromC.s, a.joins.length ? a.joins[0].s - 1 : fromC.e) });
+      st.note = a.commaJoin
+        ? `FROM lists several tables separated by commas: that is a CROSS JOIN, every row of one with every row of the other (${plural(st.rows.length, 'row')}). Any WHERE condition linking them is applied in the WHERE stage.`
+        : /^\(/.test(a.firstItem)
+          ? `FROM is a <b>subquery</b>: it runs completely first, and its result (${plural(st.rows.length, 'row')}, shown here) is treated as an ordinary table by the outer query. Anything it computed — even window functions or aggregates — is now a plain column the outer WHERE can filter.`
+          : `FROM reads <code>${esc(short(a.firstItem))}</code>: ${plural(st.rows.length, 'row')}, every column. Nothing is filtered yet; every later clause works on this row set.`;
+    }
+    // 2. JOINs
+    for (const j of a.joins) {
+      const before = stages[stages.length - 1].rows.length;
+      const st = await add({ key: 'join', name: j.type === 'INNER' ? 'JOIN' : j.type + ' JOIN', sql: `${W}SELECT * FROM ${j.upTo}`, range: lines(j.s, j.e), join: j });
+      const n = st.rows.length;
+      let why = '';
+      if (j.type.includes('CROSS')) why = `A CROSS JOIN pairs every row with every row: ${before} × (right side) = ${n}.`;
+      else if (j.type.includes('LEFT')) why = `LEFT JOIN keeps every row from the left side. A left row with no match gets one row with NULLs in the right side's columns; a left row with several matches is repeated once per match.`;
+      else if (j.type.includes('RIGHT')) why = `RIGHT JOIN keeps every row from the right side; unmatched right rows get NULLs for the left side's columns.`;
+      else if (j.type.includes('FULL')) why = `FULL JOIN keeps unmatched rows from both sides, NULL-filling the missing half.`;
+      else why = `INNER JOIN keeps only pairs where <code>${esc(short(j.cond.replace(/^(on|using)\s+/i, ''), 60))}</code> is TRUE. Rows with no partner disappear, and rows with several partners are repeated.`;
+      st.note = `<code>${esc(short(j.text, 60))}</code>: ${before} rows → ${plural(n, 'row')}. ${why}` + (n > before && !j.type.includes('CROSS') ? ` <b>Fan-out:</b> the row count grew, so at least one row matched more than once — watch out if you SUM or COUNT after this.` : '');
+    }
+    // 3. WHERE
+    const Wc = a.where ? ` WHERE ${a.where}` : '';
+    if (a.where) {
+      const st = await add({ key: 'where', name: 'WHERE', sql: `${W}SELECT *, ${kc(a.where)} AS _keep FROM ${a.from}`, range: lines(a.clauses.WHERE.s, a.clauses.WHERE.e) });
+      const unk = st.keep.filter(k => k === 'unknown').length, kept = live(st);
+      st.note = `WHERE <code>${esc(short(a.where, 70))}</code> is checked on each row and kept ${kept} of ${st.rows.length} rows.` +
+        (unk ? ` <b>${plural(unk, 'row')} ${unk === 1 ? 'was' : 'were'} dropped because the condition was NULL (unknown)</b>, not FALSE: WHERE keeps only rows where it is TRUE.` : '') +
+        ` WHERE runs before GROUP BY and SELECT, so it cannot see aggregates or column aliases.`;
+    }
+    // 4. GROUP BY
+    const grouped = !!a.groupBy || a.aggs.length > 0;
+    let keys = [];
+    if (a.groupBy && !a.groupingSets) {
+      const inputCols = stages[stages.length - 1].cols.map(c => c.toLowerCase());
+      keys = a.groupItems.map(g => {
+        if (/^\d+$/.test(g)) { const it = a.selectList[+g - 1]; return it ? it.expr : g; }
+        const bare = g.replace(/^"|"$/g, '');
+        if (/^[\w"]+$/.test(g) && !inputCols.includes(bare.toLowerCase())) { const it = a.selectList.find(s => s.alias && s.name === (g[0] === '"' ? bare : bare.toLowerCase())); if (it) return it.expr; }
+        return g;
+      });
+      const keyExpr = `concat_ws(' · ', ${keys.map(k => `coalesce((${k})::text, 'NULL')`).join(', ')})`;
+      const st = await add({ key: 'group', name: 'GROUP BY', sql: `${W}SELECT *, dense_rank() OVER (ORDER BY ${keys.join(', ')}) AS _grp, ${keyExpr} AS _key FROM ${a.from}${Wc} ORDER BY _grp`, range: lines(a.clauses['GROUP BY'].s, a.clauses['GROUP BY'].e), hlNew: false });
+      const g = new Set(st.grp).size;
+      st.note = `GROUP BY <code>${esc(short(a.groupBy, 50))}</code> sorts the ${st.rows.length} surviving rows into <b>${plural(g, 'group')}</b> (one colour band per group). Rows with equal keys share a band — and all NULL keys share one band. From here on, each group will become exactly one output row, so SELECT may only use the group keys and aggregates.`;
+      st.groups = g;
+    } else if (a.groupBy && a.groupingSets) {
+      const st = await add({ key: 'group', name: 'GROUP BY', sql: `${W}SELECT * FROM ${a.from}${Wc}`, range: lines(a.clauses['GROUP BY'].s, a.clauses['GROUP BY'].e), hlNew: false });
+      st.note = `<code>${esc(short(a.groupBy, 60))}</code> asks for several groupings at once (like running a few GROUP BYs and UNION-ing them). These are the input rows; in the SELECT stage, NULL in a key column marks a subtotal or grand-total row.`;
+    } else if (grouped) {
+      const st = await add({ key: 'group', name: 'GROUP BY', implicit: true, sql: `${W}SELECT *, 1 AS _grp, 'all rows' AS _key FROM ${a.from}${Wc}`, range: lines(a.clauses.SELECT.s, a.clauses.SELECT.e), hlNew: false });
+      st.note = `There is no GROUP BY, but the query uses an aggregate (${[...new Set(a.aggs.map(x => x.name))].join(', ')}). So all ${plural(st.rows.length, 'row')} form <b>one single group</b> and the result has exactly one row — even if no rows survived.`;
+      st.groups = 1;
+    }
+    // 5. HAVING
+    const Gc = a.groupBy ? ` GROUP BY ${a.groupBy}` : '';
+    if (a.having) {
+      const names = a.groupBy && !a.groupingSets ? keys.map((k, i) => { const it = a.selectList.find(s => s.expr === k && s.name); return `${k} AS "${it ? it.name : short(a.groupItems[i], 30).replace(/"/g, '')}"`; }) : [];
+      const hc = calls(a.sig, a.clauses.HAVING.bi, a.clauses.HAVING.ei).agg.map(c => a.src.slice(c.s, c.e));
+      const extra = [...new Set(hc)].filter(x => x.toLowerCase() !== 'count(*)').map(x => `${x} AS "${short(x, 40).replace(/"/g, '')}"`);
+      const colsSql = [...names, 'count(*) AS rows_in_group', ...extra, `${kc(a.having)} AS _keep`].join(', ');
+      const st = await add({ key: 'having', name: 'HAVING', sql: `${W}SELECT ${colsSql} FROM ${a.from}${Wc}${Gc}`, range: lines(a.clauses.HAVING.s, a.clauses.HAVING.e), hlNew: false });
+      st.hl = st.cols.map((c, i) => i >= names.length);
+      const unk = st.keep.filter(k => k === 'unknown').length;
+      st.note = `HAVING <code>${esc(short(a.having, 60))}</code> is checked once per <b>group</b> (one row per group here) and kept ${live(st)} of ${plural(st.rows.length, 'group')}.` + (unk ? ` ${unk} group(s) gave NULL and were dropped.` : '') + ` Unlike WHERE, HAVING runs after grouping, so it can use aggregates.`;
+    }
+    // 6. SELECT (window functions run here)
+    const base = `${a.from}${Wc}${Gc}${a.having ? ' HAVING ' + a.having : ''}${a.window ? ' WINDOW ' + a.window : ''}`;
+    let selSt;
+    if (a.distinctOn) {
+      selSt = await add({ key: 'select', name: 'SELECT + DISTINCT ON', sql: `${W}SELECT DISTINCT ON ${a.distinctOn} ${a.selectText} FROM ${base}${a.orderBy ? ' ORDER BY ' + a.orderBy : ''}`, range: lines(a.clauses.SELECT.s, a.clauses.SELECT.e) });
+      selSt.note = `DISTINCT ON <code>${esc(a.distinctOn)}</code> keeps the <b>first row of each key</b>, where "first" is decided by ORDER BY (which must start with the same expressions). Result: ${plural(selSt.rows.length, 'row')}.`;
+    } else {
+      selSt = await add({ key: 'select', name: a.windows.length ? 'SELECT + window' : 'SELECT', sql: `${W}SELECT ${a.selectText} FROM ${base}`, range: lines(a.clauses.SELECT.s, a.clauses.SELECT.e) });
+      const newCols = selSt.cols.filter((c, i) => selSt.hl && selSt.hl[i]);
+      let n = `SELECT now computes the output columns`;
+      n += grouped ? ` — one row per group (${plural(selSt.rows.length, 'row')}).` : ` for each of the ${plural(selSt.rows.length, 'row')}.`;
+      if (newCols.length) n += ` Computed / renamed columns are highlighted: <code>${newCols.map(esc).join('</code>, <code>')}</code>.`;
+      if (a.windows.length) n += ` <b>Window functions (${[...new Set(a.windows.map(w => w.name))].join(', ')}) run in this stage</b>, after WHERE/GROUP BY/HAVING, looking across the surviving rows without collapsing them. That is why they cannot appear in WHERE.`;
+      n += ` Aliases defined here (AS …) only exist from now on — ORDER BY can use them, WHERE could not.`;
+      selSt.note = n;
+    }
+    // 7. DISTINCT
+    if (a.distinct) {
+      const seen = new Set();
+      const keep = selSt.rows.map(r => { const k = key(r); if (seen.has(k)) return 'dup'; seen.add(k); return 'keep'; });
+      const st = { key: 'distinct', name: 'DISTINCT', sql: `-- duplicates marked on the SELECT-stage rows\n${W}SELECT DISTINCT ${a.selectText} FROM ${base}`, cols: selSt.cols, rows: selSt.rows, keep, range: lines(a.clauses.SELECT.s, a.clauses.SELECT.s + 15), prev: selSt };
+      const check = await run(st.sql);
+      st.check = check.rows.length;
+      const d = keep.filter(k => k === 'dup').length;
+      st.note = `DISTINCT removes rows that are identical in <b>every</b> output column: ${plural(d, 'duplicate')} struck out, ${check.rows.length} left. NULLs count as equal to each other here (unlike in =).`;
+      stages.push(st);
+    }
+    // 8. ORDER BY
+    let last = stages[stages.length - 1];
+    if (a.orderBy && !a.distinctOn) {
+      const st = await add({ key: 'order', name: 'ORDER BY', sql: `${W}SELECT ${a.distinct ? 'DISTINCT ' : ''}${a.selectText} FROM ${base} ORDER BY ${a.orderBy}`, range: lines(a.clauses['ORDER BY'].s, a.clauses['ORDER BY'].e), hlNew: false });
+      st.note = `ORDER BY <code>${esc(short(a.orderBy, 60))}</code> sorts the final rows. It runs after SELECT, so it may use column aliases. Without ORDER BY the row order is <b>not guaranteed</b>. In PostgreSQL, NULLs sort last in ASC and first in DESC unless you write NULLS FIRST/LAST.`;
+      last = st;
+    }
+    // 9. LIMIT / OFFSET
+    if (a.limitText) {
+      const ok = (a.limit === undefined || a.limit === null || Number.isInteger(a.limit)) && (a.offset === undefined || Number.isInteger(a.offset));
+      if (ok) {
+        const off = a.offset || 0, lim = a.limit == null ? Infinity : a.limit;
+        const keep = last.rows.map((r, i) => i < off ? 'offset' : i >= off + lim ? 'false' : 'keep');
+        const st = { key: 'limit', name: 'LIMIT/OFFSET', sql: sql, cols: last.cols, rows: last.rows, keep, range: lines(a.clauses.LIMIT ? a.clauses.LIMIT.s : (a.clauses.OFFSET || a.clauses.FETCH).s, sql.length), prev: last };
+        st.note = `<code>${esc(a.limitText)}</code>${off ? ` skips the first ${off} row(s) and then` : ''} keeps at most ${lim === Infinity ? 'all' : lim} row(s). It is applied last, after ORDER BY${a.orderBy ? '' : ' — and this query has no ORDER BY, so <b>which</b> rows you get is arbitrary'}.`;
+        stages.push(st);
+        last = st;
+      } else {
+        const st = await add({ key: 'limit', name: 'LIMIT/FETCH', sql: sql, range: lines((a.clauses.LIMIT || a.clauses.OFFSET || a.clauses.FETCH).s, sql.length), hlNew: false });
+        st.note = `<code>${esc(a.limitText)}</code> trims the sorted rows to the final answer.`;
+        last = st;
+      }
+    }
+    return { stages, final: stages[stages.length - 1] };
+  }
+
+  async function authoredStages(p, sql, run) {
+    const stages = [];
+    for (const s of p.stages) {
+      const raw = await run(s.sql, { after: !!s.after, before: s.before });
+      const st = Object.assign({ key: s.key || 'custom', name: s.name, sql: s.sql, note: s.note, range: s.lines || null, authored: true }, extract(raw));
+      st.prev = stages[stages.length - 1] || null;
+      if (s.hl) st.hl = st.cols.map(c => s.hl.includes(c));
+      else if (st.prev && s.hlNew !== false) st.hl = st.cols.map(c => !st.prev.cols.includes(c));
+      stages.push(st);
+    }
+    return { stages, final: stages[stages.length - 1], authored: true };
+  }
+
+  // rows that survive a stage
+  function liveRows(st) { return st.keep ? st.rows.filter((r, i) => st.keep[i] === 'keep') : st.rows; }
+
+  // ------------------------------------------------------------------ join view
+  function relAlias(rel) {
+    const sig = sigTokens(rel);
+    const last = sig[sig.length - 1], prev = sig[sig.length - 2];
+    if (!last) return null;
+    if (sig.length >= 2 && (last.t === 'word' || last.t === 'qid') && (prev.t === 'word' || prev.t === 'qid' || prev.t === ')')) {
+      const body = prev.u === 'AS' ? rel.slice(0, prev.s).trim() : rel.slice(0, prev.e).trim();
+      return { body, alias: last.v };
+    }
+    if (sig.length === 1 || (sig.length === 3 && sig[1].t === '.')) return { body: rel, alias: last.v };
+    return null;
+  }
+  // Which join to draw: cfg.index (default 0). Only the first join has a plain table on its left.
+  function joinPlan(sql, idx = 0) {
+    const a = analyze(sql);
+    if (a.kind !== 'select' || !a.joins || !a.joins.length || a.commaJoin) return null;
+    const j = a.joins[idx]; if (!j || j.natural || j.lateral) return null;
+    const L = relAlias(a.firstItem), R = relAlias(j.rel);
+    if (!L || !R || idx > 0) return null;
+    const num = r => `(SELECT row_number() OVER () AS _rn, * FROM ${r.body} ${r.alias}) ${r.alias}`;
+    const W = a.W;
+    return {
+      a, j, L, R,
+      leftSql: `${W}SELECT * FROM ${num(L)} ORDER BY _rn`,
+      rightSql: `${W}SELECT * FROM ${num(R)} ORDER BY _rn`,
+      pairsSql: `${W}SELECT ${L.alias}._rn AS l, ${R.alias}._rn AS r FROM ${num(L)} ${j.type === 'INNER' ? '' : j.type + ' '}JOIN ${num(R)} ${j.cond}`,
+    };
+  }
+  async function joinView(sql, run, idx) {
+    const jp = joinPlan(sql, idx); if (!jp) return null;
+    const left = await run(jp.leftSql), right = await run(jp.rightSql), pairs = await run(jp.pairsSql);
+    const out = { plan: jp, left, right, pairs: pairs.rows.map(r => [r[0] === null ? null : +r[0], r[1] === null ? null : +r[1]]) };
+    // The ON-vs-WHERE trap: a LEFT JOIN whose WHERE filters on the right table's columns.
+    const { a, j, R } = jp;
+    if (j.type === 'LEFT' && a.joins.length === 1 && a.where && /^on\b/i.test(j.cond) && new RegExp('\\b' + R.alias.replace(/"/g, '') + '\\.').test(a.where)) {
+      out.trap = {
+        where: a.where,
+        whereSql: `${a.W}SELECT * FROM ${a.from} WHERE ${a.where}`,
+        onSql: `${a.W}SELECT * FROM ${a.firstItem} LEFT JOIN ${j.rel} ${j.cond} AND (${a.where})`,
+      };
+      out.trap.whereRes = await run(out.trap.whereSql);
+      out.trap.onRes = await run(out.trap.onSql);
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------ NULL view
+  function nullSql(cfg) {
+    const from = /^\s*(select|with|values)\b/i.test(cfg.from) ? `(${cfg.from}) AS s` : cfg.from;
+    const cols = cfg.exprs.map(e => `CASE WHEN (${e}) THEN 'TRUE' WHEN NOT (${e}) THEN 'FALSE' ELSE 'NULL' END AS "${short(e, 60).replace(/"/g, "'")}"`);
+    return `SELECT ${cfg.show || '*'}, ${cols.join(', ')} FROM ${from}`;
+  }
+
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+  return { tokenize, blankComments, sigTokens, analyze, fmtVal, toResult, PARSERS, parseExpected, compare, endsWithOrderBy,
+    splitNotes, cleanCode, lineOf, setupSQL, tablesIn, pipeline, liveRows, joinPlan, joinView, nullSql, esc, short, key };
+});

@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 0 · Foundations — SQL Notes</title>
+<meta name="description" content="SQL foundations for interviews: SELECT, WHERE, ORDER BY, data types, CASE, CAST and integer division, ROUND, string functions, NULLS FIRST/LAST, INSERT/UPDATE/DELETE, DDL — every example runs on real PostgreSQL in your browser.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=1">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 0 · Foundations · the grammar every later tier builds on</span>
+<h1>Foundations</h1>
+<p class="lead">Before execution order, joins and windows, you need the grammar to be automatic: how to filter, compute, convert, sort and change data — and the small traps (integer division, NULL sorting, quoting) that cost people interviews. Every example below runs on <b>real PostgreSQL</b> (PGlite, in your browser).</p>
+
+<div class="callout tip"><div class="callout-title">How to use the problem cards</div>
+<p>Open a card and press <b>Step ▶</b>. The <b>Pipeline</b> tab runs the query one clause at a time in execution order: rows a clause removes are <span style="color:var(--red);text-decoration:line-through">struck out in red</span>, new columns are <span style="background:#fff8d6">highlighted</span>, and groups are colour bands. <b>🎯 Trace it myself</b> hides each table until you predict how many rows come out. <b>✎ Edit &amp; run</b> lets you change the data or the query and checks your result against the expected output.</p></div>
+
+<!-- ============================================================== 1 -->
+<h2 id="select"><span class="secnum">1</span>SELECT, WHERE, ORDER BY</h2>
+<p>A query is written in one order and <b>run in another</b>. Tier 1 is all about that; for now remember the shape:</p>
+<pre class="sql">
+SELECT   col1, col2 AS nicer_name, expression   -- 5. pick / compute columns
+FROM     some_table                             -- 1. which rows to start from
+WHERE    condition                              -- 2. keep rows where condition is TRUE
+GROUP BY …                                      -- 3. (Tier 1)
+HAVING   …                                      -- 4. (Tier 1)
+ORDER BY col1 DESC, col2                        -- 6. sort
+LIMIT    10 OFFSET 20;                          -- 7. cut
+</pre>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Operator</th><th>Meaning</th><th>Watch out</th></tr>
+<tr><td><code>= &lt;&gt; != &lt; &lt;= &gt; &gt;=</code></td><td>comparisons</td><td>any comparison with NULL gives NULL, not TRUE/FALSE</td></tr>
+<tr><td><code>AND OR NOT</code></td><td>combine conditions</td><td>AND binds tighter than OR: <code>a OR b AND c</code> = <code>a OR (b AND c)</code></td></tr>
+<tr><td><code>BETWEEN a AND b</code></td><td><code>&gt;= a AND &lt;= b</code></td><td><b>inclusive on both ends</b>; with timestamps, <code>BETWEEN '2024-01-01' AND '2024-01-31'</code> misses Jan 31 after midnight — use <code>&gt;= '2024-01-01' AND &lt; '2024-02-01'</code></td></tr>
+<tr><td><code>IN (1, 2, 3)</code></td><td>equal to any value in the list</td><td><code>NOT IN</code> with a NULL in the list returns nothing (Tier 1)</td></tr>
+<tr><td><code>LIKE 'ab%'</code>, <code>ILIKE</code></td><td>pattern: <code>%</code> any run, <code>_</code> one char</td><td>LIKE is case-sensitive in PostgreSQL; ILIKE is not</td></tr>
+<tr><td><code>IS NULL</code>, <code>IS NOT NULL</code></td><td>test for NULL</td><td>never <code>= NULL</code></td></tr>
+<tr><td><code>IS DISTINCT FROM</code></td><td><code>&lt;&gt;</code> that treats NULL as a value</td><td>MySQL: <code>NOT (a &lt;=&gt; b)</code></td></tr>
+</table></div>
+<div class="callout idea"><div class="callout-title">Tips &amp; tricks</div><ul>
+<li><b>Quote strings with single quotes</b>, identifiers with double quotes: <code>WHERE "Order Date" &gt; '2024-01-01'</code>. Unquoted identifiers are folded to lower case in PostgreSQL (<code>SELECT Name</code> reads column <code>name</code>).</li>
+<li><b>Column aliases</b> (<code>AS total</code>) exist only from the SELECT stage on: you can use them in ORDER BY, not in WHERE.</li>
+<li><code>SELECT *</code> is fine for exploring; in production code and interview answers, list the columns — the output contract should not change when someone adds a column.</li>
+<li>Prefer <code>EXISTS</code>/<code>IN</code> to joins when you only need to <i>filter</i> (Tier 2), and write date ranges as half-open intervals <code>[start, end)</code>.</li>
+</ul></div>
+<div data-id="t0-recyclable"></div>
+<h3 class="group-h" id="g-select">Problems · filtering &amp; sorting</h3>
+<div data-group="t0:select"></div>
+
+<!-- ============================================================== 2 -->
+<h2 id="types"><span class="secnum">2</span>Data types</h2>
+<p>Picking the type decides what comparisons, arithmetic and sorting mean. These are the ones interviews use:</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Kind</th><th>PostgreSQL</th><th>Notes / other databases</th></tr>
+<tr><td>whole numbers</td><td><code>smallint</code>, <code>int</code> (4 bytes, ±2.1 billion), <code>bigint</code></td><td>use bigint for ids and counters that may grow; MySQL has <code>UNSIGNED</code>, PostgreSQL does not</td></tr>
+<tr><td>exact decimals</td><td><code>numeric(p, s)</code> = <code>decimal</code></td><td><b>money goes here</b>: <code>numeric(12,2)</code>. Exact, slower than float</td></tr>
+<tr><td>approximate</td><td><code>real</code>, <code>double precision</code> (float8)</td><td><code>0.1 + 0.2 = 0.30000000000000004</code>; never for money or equality tests</td></tr>
+<tr><td>text</td><td><code>text</code>, <code>varchar(n)</code>, <code>char(n)</code></td><td>in PostgreSQL text and varchar perform the same; char(n) pads with spaces (avoid). SQL Server: <code>nvarchar</code> for Unicode</td></tr>
+<tr><td>true/false</td><td><code>boolean</code> (<code>true/false/NULL</code>)</td><td>MySQL: <code>TINYINT(1)</code>; SQL Server: <code>BIT</code>; Oracle had none until 23ai</td></tr>
+<tr><td>dates &amp; times</td><td><code>date</code>, <code>timestamp</code>, <code>timestamptz</code>, <code>interval</code></td><td><code>timestamptz</code> stores an absolute instant (shown in the session time zone) — use it for events. MySQL: <code>DATETIME</code>/<code>TIMESTAMP</code>; SQL Server: <code>datetime2</code>, <code>datetimeoffset</code></td></tr>
+<tr><td>semi-structured</td><td><code>jsonb</code> (binary, indexable), <code>json</code></td><td>Tier 8. Snowflake <code>VARIANT</code>, BigQuery <code>JSON</code>, SQL Server stores JSON in nvarchar</td></tr>
+<tr><td>others</td><td><code>uuid</code>, arrays (<code>int[]</code>), <code>bytea</code></td><td>arrays are PostgreSQL / BigQuery / Snowflake only</td></tr>
+</table></div>
+<p><b>Converting</b>: <code>CAST(x AS numeric)</code> is standard; PostgreSQL also has <code>x::numeric</code>. Text → number or date fails on bad input — clean with <code>NULLIF</code>, <code>TRIM</code>, <code>REPLACE</code> first, or use a safe-cast function where the dialect has one.</p>
+<pre class="sql">
+SELECT CAST('42' AS int),            -- 42
+       '3.14'::numeric(4,1),         -- 3.1
+       DATE '2024-02-29',            -- a typed literal
+       TIMESTAMP '2024-02-29 13:00',
+       INTERVAL '3 days',
+       TO_DATE('29/02/2024', 'DD/MM/YYYY'),
+       NULLIF('', '')::int;          -- NULL instead of an error
+</pre>
+<div class="callout trap"><div class="callout-title">Trap: implicit casts differ by database</div><p>MySQL happily compares <code>'abc' = 0</code> (TRUE — the string becomes 0) and <code>'5 apples' + 1 = 6</code>. PostgreSQL refuses to guess and raises an error. In interviews, cast explicitly and say why.</p></div>
+<h3 class="group-h" id="g-types">Problems · types &amp; casting</h3>
+<div data-group="t0:types"></div>
+
+<!-- ============================================================== 3 -->
+<h2 id="case"><span class="secnum">3</span>CASE expressions</h2>
+<div class="grid2">
+<pre class="sql">
+-- searched CASE: any conditions
+CASE
+  WHEN score >= 90 THEN 'A'
+  WHEN score >= 80 THEN 'B'
+  ELSE 'C'                 -- optional; default NULL
+END
+</pre>
+<pre class="sql">
+-- simple CASE: compare one value
+CASE status
+  WHEN 'p' THEN 'pending'
+  WHEN 's' THEN 'shipped'
+  ELSE 'other'
+END
+</pre>
+</div>
+<div class="callout idea"><div class="callout-title">Tips &amp; tricks</div><ul>
+<li><b>First TRUE branch wins</b>, so order WHEN clauses from most to least specific (<code>&gt;= 90</code> before <code>&gt;= 80</code>).</li>
+<li><b>No ELSE means ELSE NULL.</b> That is often what you want inside aggregates: <code>COUNT(CASE WHEN paid THEN 1 END)</code> counts only paid rows because COUNT skips NULLs (Tier 1 pivots are built on this).</li>
+<li>The simple form <code>CASE x WHEN NULL</code> never matches (it is <code>x = NULL</code>). Use <code>CASE WHEN x IS NULL</code>.</li>
+<li>All branches must have one type. CASE can appear anywhere an expression can: SELECT, WHERE, ORDER BY (custom sort order), GROUP BY, inside aggregates, in UPDATE … SET.</li>
+<li>Custom sort: <code>ORDER BY CASE priority WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END</code>.</li>
+<li>Shorthands: <code>COALESCE(a, b, c)</code> = first non-NULL; <code>NULLIF(a, b)</code> = NULL if a = b else a; <code>GREATEST/LEAST</code> (PostgreSQL ignores NULLs in them, MySQL returns NULL!).</li>
+</ul></div>
+<h3 class="group-h" id="g-case">Problems · CASE</h3>
+<div data-group="t0:case"></div>
+
+<!-- ============================================================== 4 -->
+<h2 id="division"><span class="secnum">4</span>CAST, integer division, ROUND &amp; precision</h2>
+<p>The single most common silent bug in SQL interviews: <b>integer ÷ integer = integer</b> in PostgreSQL. <code>SELECT 5 / 2</code> returns <code>2</code>, and <code>SELECT 1 / 3 * 100</code> returns <code>0</code>.</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Expression</th><th>PostgreSQL</th><th>MySQL</th><th>SQL Server</th><th>SQLite</th><th>BigQuery</th></tr>
+<tr><td><code>5 / 2</code></td><td>2</td><td>2.5000</td><td>2</td><td>2</td><td>2.5</td></tr>
+<tr><td><code>5 / 2.0</code></td><td>2.5000000000000000</td><td>2.50000</td><td>2.500000</td><td>2.5</td><td>2.5</td></tr>
+<tr><td><code>-7 / 2</code></td><td>-3 (toward zero)</td><td>-3.5000</td><td>-3</td><td>-3</td><td>-3.5</td></tr>
+<tr><td><code>5 % 3</code></td><td>2</td><td>2 (also MOD)</td><td>2</td><td>2</td><td>MOD(5,3)</td></tr>
+<tr><td>integer division</td><td><code>div(5,2)</code> or ints</td><td><code>5 DIV 2</code></td><td>ints</td><td>ints</td><td><code>DIV(5,2)</code></td></tr>
+<tr><td><code>1 / 0</code></td><td>error</td><td>NULL (warning)</td><td>error</td><td>NULL</td><td>error (<code>SAFE_DIVIDE</code> → NULL)</td></tr>
+</table></div>
+<pre class="sql">
+SELECT 5 / 2              AS int_div,       -- 2
+       5::numeric / 2     AS fixed,         -- 2.5000000000000000
+       ROUND(5::numeric / 3, 2),            -- 1.67
+       ROUND(100.0 * 1 / 3, 1),             -- 33.3  (multiply by 100.0 FIRST)
+       TRUNC(2.789, 1),                     -- 2.7
+       CEIL(2.1), FLOOR(-2.1),              -- 3, -3
+       0.1::float8 + 0.2::float8;           -- 0.30000000000000004
+</pre>
+<div class="callout idea"><div class="callout-title">Tips &amp; tricks</div><ul>
+<li><b>Cast before you divide</b>, not after: <code>ROUND(a::numeric / b, 2)</code>. A cast on the result keeps the truncated integer.</li>
+<li>Percentages: <code>ROUND(100.0 * part / total, 2)</code> — the <code>100.0</code> must come first so everything after it is decimal.</li>
+<li><code>ROUND(double precision, 2)</code> does not exist in PostgreSQL — cast to numeric. <code>AVG(int)</code> returns numeric, so <code>ROUND(AVG(x), 2)</code> is fine.</li>
+<li>Divide-by-zero: <code>a / NULLIF(b, 0)</code> returns NULL instead of an error (Tier 1).</li>
+<li>Format for display with <code>TO_CHAR(1234.5, 'FM9,999.00')</code> → <code>1,234.50</code> — but return numbers, not formatted strings, when someone else will compute with them.</li>
+</ul></div>
+<div data-id="t0-int-division"></div>
+
+<!-- ============================================================== 5 -->
+<h2 id="strings"><span class="secnum">5</span>String functions</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Task</th><th>PostgreSQL</th><th>Other dialects</th></tr>
+<tr><td>length</td><td><code>LENGTH(s)</code> = <code>CHAR_LENGTH(s)</code> (chars), <code>OCTET_LENGTH(s)</code> (bytes)</td><td>MySQL <code>LENGTH</code> = bytes, <code>CHAR_LENGTH</code> = chars; SQL Server <code>LEN</code> (drops trailing spaces)</td></tr>
+<tr><td>case</td><td><code>UPPER</code>, <code>LOWER</code>, <code>INITCAP</code></td><td>INITCAP: Oracle, Snowflake, BigQuery; not MySQL/SQL Server</td></tr>
+<tr><td>pieces</td><td><code>LEFT(s, n)</code>, <code>RIGHT(s, n)</code>, <code>SUBSTRING(s FROM 2 FOR 3)</code>, <code>SUBSTR(s, 2, 3)</code></td><td>positions start at <b>1</b> everywhere</td></tr>
+<tr><td>find</td><td><code>POSITION('@' IN s)</code>, <code>STRPOS(s, '@')</code></td><td>MySQL <code>LOCATE/INSTR</code>, SQL Server <code>CHARINDEX('@', s)</code></td></tr>
+<tr><td>split</td><td><code>SPLIT_PART(s, '@', 2)</code>, <code>STRING_TO_ARRAY</code>, <code>regexp_split_to_table</code></td><td>MySQL <code>SUBSTRING_INDEX</code>, SQL Server <code>STRING_SPLIT</code>, BigQuery <code>SPLIT</code></td></tr>
+<tr><td>clean</td><td><code>TRIM(s)</code>, <code>LTRIM/RTRIM</code>, <code>REPLACE(s, a, b)</code>, <code>TRANSLATE</code></td><td>same names nearly everywhere</td></tr>
+<tr><td>glue</td><td><code>a || b</code>, <code>CONCAT(a, b)</code>, <code>CONCAT_WS(',', a, b)</code></td><td><code>||</code> with NULL → NULL; <code>CONCAT</code> skips NULLs (MySQL's does not!)</td></tr>
+<tr><td>pad</td><td><code>LPAD(id::text, 5, '0')</code> → <code>00042</code></td><td>SQL Server: <code>RIGHT('00000' + CAST(id AS varchar), 5)</code></td></tr>
+<tr><td>aggregate</td><td><code>STRING_AGG(x, ',' ORDER BY x)</code></td><td>MySQL <code>GROUP_CONCAT</code>, Oracle/Snowflake <code>LISTAGG</code>, SQL Server <code>STRING_AGG … WITHIN GROUP</code></td></tr>
+</table></div>
+<p><b>Patterns.</b> <code>LIKE</code> has two wildcards: <code>%</code> (any run, even empty) and <code>_</code> (exactly one). To match a literal % or _, escape it: <code>LIKE '50\%%'</code> (PostgreSQL's default escape is backslash) or <code>LIKE '50!%%' ESCAPE '!'</code>. For real patterns use regular expressions:</p>
+<pre class="sql">
+SELECT 'ann@sqlnotes.dev' ~  '^[a-z]+@',          -- true: regex match (case-sensitive)
+       'ANN@x'            ~* '^[a-z]+@',          -- true: case-insensitive
+       regexp_replace('2024-07-01', '(\d+)-(\d+)-(\d+)', '\3/\2/\1'),   -- 01/07/2024
+       (regexp_match('order #4471', '#(\d+)'))[1],                       -- 4471
+       'a,b,,c' LIKE '%,,%';                       -- true
+</pre>
+<div class="callout trap"><div class="callout-title">Trap: NULL in concatenation</div><p><code>first_name || ' ' || middle_name || ' ' || last_name</code> is NULL for everybody without a middle name. Use <code>CONCAT_WS(' ', first_name, middle_name, last_name)</code>, which skips NULLs (and the extra separator).</p></div>
+<h3 class="group-h" id="g-strings">Problems · strings &amp; patterns</h3>
+<div data-group="t0:strings"></div>
+
+<!-- ============================================================== 6 -->
+<h2 id="order"><span class="secnum">6</span>ORDER BY, NULLS FIRST / LAST, LIMIT</h2>
+<ul>
+<li><code>ORDER BY</code> can use a column, an alias from SELECT, an expression, or a position (<code>ORDER BY 2</code> — fine in an interview scratchpad, fragile in code).</li>
+<li>Each key has its own direction: <code>ORDER BY dept ASC, salary DESC</code>. ASC is the default.</li>
+<li><b>NULL ordering is dialect-specific.</b> PostgreSQL/Oracle: NULL is the largest value (last in ASC, first in DESC). MySQL/SQL Server/SQLite: smallest. Write <code>NULLS FIRST</code>/<code>NULLS LAST</code> whenever NULLs are possible.</li>
+<li><b>Without ORDER BY, order is not guaranteed</b> — not by insertion order, not by the primary key. Many "my query is flaky" bugs are a missing ORDER BY or a tie without a tie-breaker.</li>
+<li><code>LIMIT n OFFSET m</code> (PostgreSQL, MySQL, SQLite) = standard <code>OFFSET m ROWS FETCH FIRST n ROWS ONLY</code> (PostgreSQL, Oracle 12c+, SQL Server 2012+ which requires ORDER BY). SQL Server also has <code>SELECT TOP (n)</code>. <code>FETCH FIRST 3 ROWS WITH TIES</code> keeps rows tied with the last one.</li>
+<li>Text sorts by <b>collation</b>: <code>'a' &lt; 'B'</code> may be true or false depending on it. <code>ORDER BY name COLLATE "C"</code> forces byte order.</li>
+</ul>
+<h3 class="group-h" id="g-order">Problems · sorting</h3>
+<div data-group="t0:order"></div>
+
+<!-- ============================================================== 7 -->
+<h2 id="dml"><span class="secnum">7</span>Changing data: INSERT, UPDATE, DELETE, RETURNING</h2>
+<pre class="sql">
+INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y');          -- several rows at once
+INSERT INTO t (a, b) SELECT id, name FROM staging;        -- from a query
+INSERT INTO t (a, b) VALUES (3, 'z') RETURNING id;        -- get the generated id back
+
+UPDATE t SET b = 'new', a = a + 1 WHERE a = 3;            -- right sides see the OLD row
+UPDATE t SET b = s.b FROM staging s WHERE s.id = t.a;     -- update with a join (PostgreSQL)
+
+DELETE FROM t WHERE a > 10;
+DELETE FROM t USING staging s WHERE s.id = t.a;           -- delete with a join (PostgreSQL)
+</pre>
+<div class="callout idea"><div class="callout-title">Tips &amp; tricks</div><ul>
+<li><b>Write the SELECT first.</b> Turn <code>DELETE FROM t WHERE …</code> into <code>SELECT * FROM t WHERE …</code>, check the rows, then swap the first line back.</li>
+<li><b>Use a transaction</b> for anything risky: <code>BEGIN; UPDATE …; SELECT …; ROLLBACK;</code> (or <code>COMMIT</code> when it looks right). PostgreSQL DDL is transactional too.</li>
+<li>Always list the target columns in INSERT; <code>INSERT INTO t VALUES (…)</code> breaks the day a column is added.</li>
+<li><code>RETURNING</code> (PostgreSQL, SQLite 3.35+, MariaDB) avoids a second round trip; SQL Server uses <code>OUTPUT inserted.* / deleted.*</code>. PostgreSQL 18+ RETURNING can show <code>old.col</code> and <code>new.col</code>.</li>
+<li>UPDATE … FROM with a source that matches a row <b>twice</b> updates it with an arbitrary one of the matches — deduplicate the source. MERGE (Tier 7) raises an error instead.</li>
+<li>"Insert or update" (UPSERT) is <code>INSERT … ON CONFLICT … DO UPDATE</code> or <code>MERGE</code> — Tier 7.</li>
+</ul></div>
+<div data-id="t0-delete-dupes"></div>
+<h3 class="group-h" id="g-dml">Problems · changing data</h3>
+<div data-group="t0:dml"></div>
+
+<!-- ============================================================== 8 -->
+<h2 id="ddl"><span class="secnum">8</span>Basic DDL: tables and constraints</h2>
+<pre class="sql">
+CREATE TABLE orders (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id bigint NOT NULL REFERENCES customers(id) ON DELETE RESTRICT,
+  status      text   NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','cancelled')),
+  total       numeric(12,2) NOT NULL CHECK (total >= 0),
+  placed_at   timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT one_open_order UNIQUE (customer_id, placed_at)
+);
+ALTER TABLE orders ADD COLUMN note text;
+ALTER TABLE orders ALTER COLUMN note SET DEFAULT '';
+ALTER TABLE orders DROP COLUMN note;
+CREATE INDEX orders_customer_idx ON orders (customer_id);   -- Tier 6
+DROP TABLE IF EXISTS orders;
+</pre>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Constraint</th><th>Guarantees</th><th>Gotcha</th></tr>
+<tr><td><code>NOT NULL</code></td><td>a value is always present</td><td>the cheapest and most useful constraint</td></tr>
+<tr><td><code>UNIQUE</code></td><td>no two rows share the value(s)</td><td>NULLs do not clash: many rows may have NULL (PostgreSQL 15+: <code>UNIQUE NULLS NOT DISTINCT</code>). SQL Server allows only one NULL</td></tr>
+<tr><td><code>PRIMARY KEY</code></td><td>NOT NULL + UNIQUE, one per table</td><td>creates an index; in SQL Server/MySQL InnoDB it is also the clustered order (Tier 6)</td></tr>
+<tr><td><code>FOREIGN KEY … REFERENCES</code></td><td>the value exists in the parent table</td><td>PostgreSQL does <b>not</b> index the child column automatically — add one</td></tr>
+<tr><td><code>CHECK (expr)</code></td><td>rejects rows where expr is FALSE</td><td>NULL passes a CHECK</td></tr>
+<tr><td><code>DEFAULT</code></td><td>value used when the INSERT omits the column</td><td>not a constraint: an explicit NULL is still stored</td></tr>
+</table></div>
+<p><b>DELETE vs TRUNCATE vs DROP</b>: DELETE removes chosen rows (WHERE, triggers, can be rolled back); TRUNCATE removes all rows at once (fast, no WHERE; transactional in PostgreSQL and SQL Server, not in MySQL/Oracle); DROP removes the table itself.</p>
+<h3 class="group-h" id="g-ddl">Problems · DDL</h3>
+<div data-group="t0:ddl"></div>
+
+<h2 id="cheat"><span class="secnum">✓</span>Tier 0 cheat sheet</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>If you see…</th><th>Remember</th></tr>
+<tr><td>a ratio or percentage</td><td>cast before dividing: <code>100.0 * a / b</code>, <code>a::numeric / NULLIF(b, 0)</code></td></tr>
+<tr><td>"not equal to X"</td><td>does the column allow NULL? → <code>IS DISTINCT FROM</code> or <code>OR col IS NULL</code></td></tr>
+<tr><td>"starts with", "contains"</td><td><code>LIKE 'x%'</code> / <code>LIKE '%x%'</code>; word boundaries need regex or two LIKEs</td></tr>
+<tr><td>a list per group</td><td><code>STRING_AGG(DISTINCT x, ',' ORDER BY x)</code></td></tr>
+<tr><td>sorting with NULLs or ties</td><td><code>NULLS LAST</code> + a unique tie-breaker</td></tr>
+<tr><td>text that should be a number/date</td><td><code>NULLIF</code>/<code>TRIM</code> then <code>CAST</code>, <code>TO_DATE(s, 'fmt')</code></td></tr>
+<tr><td>update/delete with another table</td><td><code>UPDATE … FROM</code>, <code>DELETE … USING</code>; SELECT first; RETURNING to see what changed</td></tr>
+</table></div>
+
+<p class="foot">SQL Notes · Tier 0. Every query on this page is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against its expected output before publishing. Problems are described in our own words; links go to the original sites.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=1"></script>
+<script src="assets/js/site.js?v=1"></script>
+<script src="assets/js/engine.js?v=1"></script>
+<script src="assets/js/viz.js?v=1"></script>
+<script src="assets/data/t0.js?v=1"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

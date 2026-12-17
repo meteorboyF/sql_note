@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 1 · Core mechanics &amp; execution traps — SQL Notes</title>
+<meta name="description" content="Logical execution order, three-valued logic and NULL traps, WHERE vs HAVING, conditional aggregation and pivots, ROLLUP/CUBE/GROUPING SETS, UNION/INTERSECT/EXCEPT — traced clause by clause on real PostgreSQL.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=1">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 1 · Core mechanics &amp; execution traps</span>
+<h1>Core mechanics</h1>
+<p class="lead">Most wrong SQL answers are not syntax errors — they run and return the wrong rows. They come from three things: not knowing the <b>order clauses run in</b>, not respecting <b>NULL's three-valued logic</b>, and confusing <b>row filters with group filters</b>. This tier makes those automatic, then adds the aggregation toolkit (pivots, subtotals, set operations).</p>
+
+<!-- ============================================================== 1 -->
+<h2 id="order"><span class="secnum">1</span>Logical execution order</h2>
+<p>You write <code>SELECT … FROM … WHERE …</code>, but the database evaluates the clauses in this <b>logical</b> order (the optimizer may physically do things differently, but the result must be as if it ran this way):</p>
+<div class="order"><span class="n">1</span><span>FROM / JOIN</span><i>→</i><span class="n">2</span><span>WHERE</span><i>→</i><span class="n">3</span><span>GROUP BY</span><i>→</i><span class="n">4</span><span>HAVING</span><i>→</i><span class="n">5</span><span>SELECT (+ window functions)</span><i>→</i><span class="n">6</span><span>DISTINCT</span><i>→</i><span class="n">7</span><span>ORDER BY</span><i>→</i><span class="n">8</span><span>LIMIT / OFFSET</span></div>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Stage</th><th>Works on</th><th>So you can…</th><th>…and you cannot</th></tr>
+<tr><td>FROM / JOIN</td><td>tables → one combined row set</td><td>reference any table's columns</td><td>—</td></tr>
+<tr><td>WHERE</td><td>single rows</td><td>filter on columns and row expressions</td><td>use aggregates, window functions or SELECT aliases</td></tr>
+<tr><td>GROUP BY</td><td>rows → groups</td><td>collapse rows sharing a key</td><td>after it, select columns that are neither keys nor aggregated</td></tr>
+<tr><td>HAVING</td><td>groups</td><td>filter on aggregates</td><td>use window functions (or aliases, except MySQL)</td></tr>
+<tr><td>SELECT</td><td>surviving rows / groups</td><td>compute columns, name them, run <b>window functions</b></td><td>refer to an alias defined in the same SELECT</td></tr>
+<tr><td>DISTINCT</td><td>output rows</td><td>remove identical rows</td><td>—</td></tr>
+<tr><td>ORDER BY</td><td>output rows</td><td>use aliases, positions, expressions</td><td>(with DISTINCT) sort by a column you did not select</td></tr>
+<tr><td>LIMIT / OFFSET</td><td>sorted rows</td><td>cut the result</td><td>—</td></tr>
+</table></div>
+<div class="callout trap"><div class="callout-title">The errors this explains (all reproduced on PostgreSQL below)</div><ul>
+<li><code>WHERE total_pay &gt; 5000</code> → <i>column "total_pay" does not exist</i> — the alias is born later, in SELECT.</li>
+<li><code>WHERE COUNT(*) &gt; 1</code> → <i>aggregate functions are not allowed in WHERE</i> — groups do not exist yet; use HAVING.</li>
+<li><code>WHERE ROW_NUMBER() OVER (…) = 1</code> → <i>window functions are not allowed in WHERE</i> — wrap in a subquery or use QUALIFY.</li>
+<li><code>SELECT dept, name, COUNT(*) … GROUP BY dept</code> → <i>column "employees.name" must appear in the GROUP BY clause or be used in an aggregate function</i> — after grouping there is one row per dept; which name would it show? (Old MySQL silently picked one.)</li>
+</ul></div>
+<div class="callout idea"><div class="callout-title">Tips &amp; tricks</div><ul>
+<li>When stuck, <b>read your query bottom-up in execution order</b> and say the row count after each stage out loud — exactly what the Pipeline tab does.</li>
+<li>Need a computed column in WHERE? Repeat the expression, or compute it in a <b>CTE / subquery</b> and filter outside. The subquery's SELECT runs before the outer WHERE.</li>
+<li>Window function results can be filtered only one level up (or with QUALIFY in Snowflake/BigQuery/DuckDB).</li>
+<li>PostgreSQL extras: GROUP BY may use output aliases and positions (<code>GROUP BY 1</code>); GROUP BY a primary key lets you select the other columns of that table.</li>
+</ul></div>
+<div data-id="t1-exec-order"></div>
+<h3 class="group-h" id="g-order">Problems · execution order</h3>
+<div data-group="t1:order"></div>
+
+<!-- ============================================================== 2 -->
+<h2 id="nulls"><span class="secnum">2</span>Three-valued logic and NULL traps</h2>
+<p>NULL means "unknown". Any comparison involving an unknown is itself unknown, so SQL conditions have <b>three</b> values: TRUE, FALSE and NULL (UNKNOWN). Filters (<code>WHERE</code>, <code>HAVING</code>, <code>ON</code>, <code>CASE WHEN</code>) keep a row only when the condition is <b>TRUE</b>.</p>
+<div class="tv" style="margin:1rem 0">
+<table><tr><th>AND</th><th>TRUE</th><th>FALSE</th><th>NULL</th></tr><tr><th>TRUE</th><td class="T">TRUE</td><td class="F">FALSE</td><td class="U">NULL</td></tr><tr><th>FALSE</th><td class="F">FALSE</td><td class="F">FALSE</td><td class="F">FALSE</td></tr><tr><th>NULL</th><td class="U">NULL</td><td class="F">FALSE</td><td class="U">NULL</td></tr></table>
+<table><tr><th>OR</th><th>TRUE</th><th>FALSE</th><th>NULL</th></tr><tr><th>TRUE</th><td class="T">TRUE</td><td class="T">TRUE</td><td class="T">TRUE</td></tr><tr><th>FALSE</th><td class="T">TRUE</td><td class="F">FALSE</td><td class="U">NULL</td></tr><tr><th>NULL</th><td class="T">TRUE</td><td class="U">NULL</td><td class="U">NULL</td></tr></table>
+<table><tr><th>x</th><th>NOT x</th></tr><tr><th>TRUE</th><td class="F">FALSE</td></tr><tr><th>FALSE</th><td class="T">TRUE</td></tr><tr><th>NULL</th><td class="U">NULL</td></tr></table>
+</div>
+<p>Rule of thumb: <code>FALSE AND anything</code> is FALSE and <code>TRUE OR anything</code> is TRUE; every other combination with a NULL is NULL.</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Where NULL bites</th><th>What happens</th><th>Do this</th></tr>
+<tr><td><code>col = NULL</code>, <code>col &lt;&gt; NULL</code></td><td>always NULL → no rows</td><td><code>IS NULL</code>, <code>IS NOT NULL</code></td></tr>
+<tr><td><code>col &lt;&gt; 'x'</code></td><td>rows where col is NULL are dropped too</td><td><code>col IS DISTINCT FROM 'x'</code> or <code>OR col IS NULL</code></td></tr>
+<tr><td><code>x NOT IN (subquery)</code></td><td>one NULL in the subquery → <b>zero rows</b></td><td><code>NOT EXISTS</code></td></tr>
+<tr><td>arithmetic / <code>||</code></td><td><code>1 + NULL</code>, <code>'a' || NULL</code> are NULL</td><td><code>COALESCE(col, 0)</code>, <code>CONCAT_WS</code></td></tr>
+<tr><td>aggregates</td><td>SUM/AVG/MIN/MAX/COUNT(col) skip NULLs; over no rows they return NULL (COUNT returns 0)</td><td>decide whether NULL means 0; <code>COALESCE(SUM(x), 0)</code></td></tr>
+<tr><td><code>AVG(col)</code></td><td>divides by the number of non-NULL values</td><td><code>AVG(COALESCE(col, 0))</code> if a missing value counts as 0</td></tr>
+<tr><td><code>x / 0</code></td><td>error in PostgreSQL</td><td><code>x / NULLIF(y, 0)</code></td></tr>
+<tr><td>GROUP BY, DISTINCT, UNION, INTERSECT</td><td>NULLs are treated as <b>equal</b> → one NULL group / one NULL row</td><td>expect a NULL group in results</td></tr>
+<tr><td>ORDER BY</td><td>NULLs last in ASC (PostgreSQL) — dialect-specific</td><td><code>NULLS FIRST/LAST</code></td></tr>
+<tr><td>UNIQUE constraint</td><td>many NULLs allowed (not equal to each other)</td><td>PostgreSQL 15+ <code>NULLS NOT DISTINCT</code></td></tr>
+<tr><td>CHECK constraint</td><td>passes on NULL (only FALSE rejects)</td><td>add <code>NOT NULL</code></td></tr>
+<tr><td>outer joins</td><td>unmatched rows get NULLs; filtering them in WHERE undoes the outer join</td><td>Tier 2: put the filter in ON</td></tr>
+</table></div>
+<pre class="sql">
+SELECT COALESCE(NULL, NULL, 'third'),   -- 'third': first non-NULL argument
+       NULLIF(5, 5),                    -- NULL:  NULL when both are equal
+       NULLIF(5, 3),                    -- 5
+       NULL IS DISTINCT FROM NULL,      -- false: NULL-safe "not equal"
+       1 IS DISTINCT FROM NULL;         -- true
+</pre>
+<div data-id="t1-never-ordered"></div>
+<h3 class="group-h" id="g-nulls">Problems · NULL traps &amp; counting</h3>
+<div data-group="t1:nulls"></div>
+
+<!-- ============================================================== 3 -->
+<h2 id="having"><span class="secnum">3</span>GROUP BY, WHERE vs HAVING</h2>
+<pre class="sql">
+SELECT   dept, COUNT(*) AS staff, AVG(salary) AS avg_salary
+FROM     employees
+WHERE    hired >= DATE '2020-01-01'    -- row filter: runs BEFORE grouping
+GROUP BY dept                          -- one group per dept
+HAVING   COUNT(*) >= 3                 -- group filter: runs AFTER grouping
+ORDER BY avg_salary DESC;
+</pre>
+<ul>
+<li><b>The GROUP BY rule:</b> every column in SELECT (and ORDER BY, HAVING) must be either a group key or inside an aggregate. Each group produces exactly one output row.</li>
+<li><b>WHERE filters rows, HAVING filters groups.</b> A condition on a plain column can go in either, but in WHERE it removes rows before the (expensive) grouping — and it changes the aggregates. A condition on an aggregate can only go in HAVING.</li>
+<li><b>HAVING without GROUP BY</b> treats the whole table as one group: the query returns one row or none.</li>
+<li><b>Aggregates without GROUP BY</b> always return exactly one row — even from an empty table (<code>COUNT</code> = 0, others NULL).</li>
+<li>GROUP BY an expression: <code>GROUP BY DATE_TRUNC('month', created_at)</code>; repeat the same expression in SELECT (or use the alias in PostgreSQL/MySQL).</li>
+<li>Useful aggregates beyond the big five: <code>COUNT(DISTINCT x)</code>, <code>STRING_AGG</code>, <code>ARRAY_AGG</code>, <code>BOOL_AND</code> / <code>BOOL_OR</code> ("all rows satisfy" / "any row satisfies"), <code>PERCENTILE_CONT</code> (Tier 5), <code>MODE() WITHIN GROUP (ORDER BY x)</code>.</li>
+</ul>
+<div class="callout idea"><div class="callout-title">Trick: "all / none / only" questions are HAVING questions</div>
+<p>"Customers whose <b>every</b> order was paid", "products sold <b>only</b> in Q1", "users who <b>never</b> did X": group by the entity, then test the whole group — <code>HAVING BOOL_AND(paid)</code>, <code>HAVING MIN(d) &gt;= a AND MAX(d) &lt;= b</code>, <code>HAVING COUNT(*) FILTER (WHERE action = 'X') = 0</code>. A WHERE clause can only look at one row at a time.</p></div>
+<h3 class="group-h" id="g-having">Problems · WHERE vs HAVING</h3>
+<div data-group="t1:having"></div>
+
+<!-- ============================================================== 4 -->
+<h2 id="pivot"><span class="secnum">4</span>Conditional aggregation and pivots</h2>
+<p>An aggregate can look at only some rows of its group. That single idea gives you counts by category, rates, and pivots — all in one pass over the table.</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Goal</th><th>Standard / PostgreSQL</th><th>Portable (works everywhere)</th></tr>
+<tr><td>count matching rows</td><td><code>COUNT(*) FILTER (WHERE status = 'paid')</code></td><td><code>SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END)</code> or <code>COUNT(CASE WHEN status = 'paid' THEN 1 END)</code></td></tr>
+<tr><td>sum matching rows</td><td><code>SUM(amount) FILTER (WHERE status = 'paid')</code> (NULL if none)</td><td><code>SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END)</code> (0 if none)</td></tr>
+<tr><td>rate / share</td><td><code>AVG((status = 'paid')::int)</code></td><td><code>AVG(CASE WHEN status = 'paid' THEN 1.0 ELSE 0 END)</code></td></tr>
+<tr><td>pivot a value into a column</td><td><code>MAX(value) FILTER (WHERE key = 'jan')</code></td><td><code>MAX(CASE WHEN key = 'jan' THEN value END)</code></td></tr>
+<tr><td>"any row" / "all rows"</td><td><code>BOOL_OR(cond)</code> / <code>BOOL_AND(cond)</code></td><td><code>MAX(CASE WHEN cond THEN 1 ELSE 0 END) = 1</code> / <code>MIN(…) = 1</code></td></tr>
+</table></div>
+<div class="callout idea"><div class="callout-title">Tips &amp; tricks</div><ul>
+<li>For a rate, <code>AVG</code> of a 0/1 flag is the cleanest — no separate numerator and denominator, no division by zero (an empty group gives NULL).</li>
+<li><code>ELSE 0</code> vs no ELSE: with <code>ELSE 0</code> an empty category gives 0; without it, NULL. Pick deliberately — pivot questions often want NULL, count questions want 0.</li>
+<li>A pivot needs the list of output columns written out. If the categories are unknown in advance, that is dynamic SQL — say so in an interview, then pivot the known ones.</li>
+<li>Unpivot (columns → rows) with <code>UNION ALL</code> or <code>CROSS JOIN LATERAL (VALUES …)</code> — see the set-operations problems.</li>
+</ul></div>
+<h3 class="group-h" id="g-pivot">Problems · conditional aggregation &amp; pivots</h3>
+<div data-group="t1:pivot"></div>
+
+<!-- ============================================================== 5 -->
+<h2 id="rollup"><span class="secnum">5</span>GROUPING SETS, ROLLUP, CUBE</h2>
+<p>Several GROUP BYs in one query. Each output row belongs to one of the groupings; the columns that are not part of that grouping are NULL.</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th>You write</th><th>Same as the groupings</th><th>Rows you get</th></tr>
+<tr><td><code>GROUP BY GROUPING SETS ((a, b), (a), ())</code></td><td>exactly the listed sets</td><td>you choose</td></tr>
+<tr><td><code>GROUP BY ROLLUP (a, b)</code></td><td><code>(a, b), (a), ()</code></td><td>details, subtotal per a, grand total — a hierarchy</td></tr>
+<tr><td><code>GROUP BY CUBE (a, b)</code></td><td><code>(a, b), (a), (b), ()</code></td><td>every combination (2ⁿ sets)</td></tr>
+<tr><td><code>GROUP BY a, ROLLUP (b, c)</code></td><td><code>(a, b, c), (a, b), (a)</code></td><td>subtotals within each a</td></tr>
+</table></div>
+<p><code>GROUPING(col)</code> is 1 in rows where <code>col</code> was rolled up (the NULL means "all"), 0 otherwise. Use it to label subtotal rows and to sort them — never rely on <code>col IS NULL</code>, because real data can be NULL too. The whole thing is equivalent to a <code>UNION ALL</code> of separate GROUP BY queries, but reads the table once.</p>
+<h3 class="group-h" id="g-rollup">Problems · subtotals</h3>
+<div data-group="t1:rollup"></div>
+
+<!-- ============================================================== 6 -->
+<h2 id="setops"><span class="secnum">6</span>Set operations: UNION, INTERSECT, EXCEPT</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Operator</th><th>Returns</th><th>Duplicates</th></tr>
+<tr><td><code>A UNION B</code></td><td>rows in A or B</td><td>removed (sort/hash cost)</td></tr>
+<tr><td><code>A UNION ALL B</code></td><td>all rows of A then all rows of B</td><td>kept — cheapest</td></tr>
+<tr><td><code>A INTERSECT B</code></td><td>rows in both</td><td>removed (<code>INTERSECT ALL</code>: min of the counts)</td></tr>
+<tr><td><code>A EXCEPT B</code> (Oracle: <code>MINUS</code>)</td><td>rows in A that are not in B</td><td>removed (<code>EXCEPT ALL</code>: counts subtracted)</td></tr>
+</table></div>
+<ul>
+<li>Branches must have the <b>same number of columns</b> with compatible types; they are matched by <b>position</b>. Output column names come from the <b>first</b> branch.</li>
+<li>Set operations compare whole rows and treat <b>NULLs as equal</b> (unlike <code>=</code>), so <code>EXCEPT</code> is a NULL-safe anti-join on all columns.</li>
+<li>Precedence: <code>INTERSECT</code> binds tighter than <code>UNION</code>/<code>EXCEPT</code>, which run left to right. Use parentheses.</li>
+<li>ORDER BY and LIMIT apply to the <b>whole</b> result and go at the end; to sort or limit one branch, wrap it in parentheses.</li>
+<li>Each branch has its own WHERE / GROUP BY / HAVING.</li>
+</ul>
+<div class="callout tip"><div class="callout-title">Interview tip</div><p>Say "UNION ALL, because the branches can't overlap" or "UNION, because the same address can be in both" — showing you chose deliberately is worth more than the syntax.</p></div>
+<h3 class="group-h" id="g-setops">Problems · set operations</h3>
+<div data-group="t1:setops"></div>
+
+<h2 id="cheat"><span class="secnum">✓</span>Tier 1 cheat sheet</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+<tr><td>"column … does not exist" for your alias</td><td>alias used before SELECT runs</td><td>repeat the expression or use a CTE</td></tr>
+<tr><td>"aggregate functions are not allowed in WHERE"</td><td>group condition in a row filter</td><td>HAVING</td></tr>
+<tr><td>"must appear in the GROUP BY clause"</td><td>non-key, non-aggregated column</td><td>add it to GROUP BY, aggregate it, or join it in afterwards</td></tr>
+<tr><td>NOT IN returns nothing</td><td>NULL in the subquery</td><td>NOT EXISTS</td></tr>
+<tr><td>rows with NULL silently missing</td><td><code>&lt;&gt;</code>/<code>=</code> on a nullable column</td><td><code>IS DISTINCT FROM</code> / <code>OR … IS NULL</code></td></tr>
+<tr><td>average too high / too low</td><td>AVG skips NULLs; integer division</td><td><code>COALESCE</code>; cast before dividing</td></tr>
+<tr><td>division by zero</td><td>empty denominator</td><td><code>NULLIF(den, 0)</code> (+ <code>COALESCE</code>)</td></tr>
+<tr><td>subtotal labels wrong</td><td>COALESCE on rolled-up NULLs</td><td><code>GROUPING()</code></td></tr>
+<tr><td>duplicates after combining queries</td><td>UNION ALL where you meant UNION (or the reverse is slow)</td><td>choose deliberately</td></tr>
+</table></div>
+
+<p class="foot">SQL Notes · Tier 1. Every query on this page is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against its expected output before publishing. Problems are described in our own words; links go to the original sites.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=1"></script>
+<script src="assets/js/site.js?v=1"></script>
+<script src="assets/js/engine.js?v=1"></script>
+<script src="assets/js/viz.js?v=1"></script>
+<script src="assets/data/t1.js?v=1"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

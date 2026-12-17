@@ -1,0 +1,334 @@
+// viz.js — the clause-by-clause visualiser. SQ.viz(host, card)
+//
+// Tabs (each one is a "pane" with its own steps; the shared bar steps the active pane):
+//   Pipeline — the logical execution order, one stage per step, each stage a real query
+//              (rows removed in red, computed columns highlighted, groups as colour bands)
+//   Join     — left table, right table, a line per matched pair, fan-out counts, NULL-filled rows,
+//              and the ON-vs-WHERE trap when the query has it
+//   NULLs    — three-valued logic tables plus live TRUE/FALSE/NULL values for the problem's predicates
+//   Edit & run — editable data + query, "Run my query" with a row diff against the expected output
+(function () {
+  'use strict';
+  const SQ = window.SQ;
+  const esc = SQ.esc;
+  const ORDER = ['FROM', 'JOIN', 'WHERE', 'GROUP BY', 'HAVING', 'SELECT', 'DISTINCT', 'ORDER BY', 'LIMIT'];
+  const KEYMAP = { from: 'FROM', join: 'JOIN', where: 'WHERE', group: 'GROUP BY', having: 'HAVING', select: 'SELECT', distinct: 'DISTINCT', order: 'ORDER BY', limit: 'LIMIT' };
+
+  SQ.viz = function (host, card, opts = {}) {
+    const { p } = card;
+    host.innerHTML = `<div class="viz">
+      <div class="viz-bar">
+        <button class="btn primary" data-a="play">▶ Run</button><button class="btn" data-a="back">◀ Back</button><button class="btn" data-a="step">Step ▶</button>
+        <button class="btn sm" data-a="reset">↺ Reset</button><span class="lbl">speed</span><input type="range" class="spd" min="1" max="5" value="3">
+        <button class="btn sm" data-a="quiz">🎯 Trace it myself</button><span class="stepc"></span>
+      </div>
+      <div class="viz-scrub"><input type="range" class="scrub" min="0" max="0" value="0"></div>
+      <div class="viz-tabs"></div>
+      <div class="viz-panes"></div>
+    </div>`;
+    const $ = s => host.querySelector(s);
+    const panesEl = $('.viz-panes'), tabsEl = $('.viz-tabs');
+    const V = { card, panes: [], cur: null, quiz: false, timer: null };
+
+    const panes = [pipelinePane(V)];
+    if (p.join !== false && SQC.joinPlan(card.sql)) panes.push(joinPane(V));
+    if (p.nulls || (p.tabs || []).includes('null')) panes.push(nullPane(V));
+    panes.push(editPane(V));
+    V.panes = panes;
+    tabsEl.innerHTML = panes.map((pn, i) => `<button class="viz-tab${i ? '' : ' on'}" data-t="${i}">${pn.label}</button>`).join('');
+    panes.forEach((pn, i) => { const d = document.createElement('div'); d.className = 'viz-pane'; d.hidden = i > 0; panesEl.appendChild(d); pn.el = d; });
+
+    const sync = () => {
+      const pn = V.cur, n = pn.count ? pn.count() : 0;
+      const stepUI = n > 0;
+      host.querySelectorAll('.viz-bar .btn, .viz-bar .spd').forEach(b => { if (b.dataset.a !== 'quiz') b.disabled = !stepUI; });
+      $('.scrub').max = Math.max(0, n - 1); $('.scrub').value = pn.idx || 0; $('.scrub').disabled = !stepUI;
+      $('.stepc').textContent = stepUI ? `${pn.unit || 'step'} ${(pn.idx || 0) + 1} / ${n}` : '';
+      $('[data-a=play]').textContent = V.timer ? '⏸ Pause' : '▶ Run';
+    };
+    V.sync = sync;
+    const go = i => { const pn = V.cur; if (!pn.count) return; const n = pn.count(); pn.idx = Math.max(0, Math.min(n - 1, i)); pn.show(pn.idx); sync(); };
+    V.go = go;
+    const stop = () => { clearInterval(V.timer); V.timer = null; sync(); };
+    const select = i => {
+      stop();
+      tabsEl.querySelectorAll('.viz-tab').forEach((t, k) => t.classList.toggle('on', k === i));
+      panes.forEach((pn, k) => pn.el.hidden = k !== i);
+      V.cur = panes[i];
+      V.cur.activate().then(() => { if (V.cur.count) go(V.cur.idx || 0); sync(); });
+      sync();
+    };
+    V.select = select;
+    tabsEl.addEventListener('click', e => { const t = e.target.closest('.viz-tab'); if (t) select(+t.dataset.t); });
+    host.querySelector('.viz-bar').addEventListener('click', e => {
+      const b = e.target.closest('[data-a]'); if (!b) return;
+      const a = b.dataset.a, pn = V.cur;
+      if (a === 'step') { stop(); go((pn.idx || 0) + 1); }
+      if (a === 'back') { stop(); go((pn.idx || 0) - 1); }
+      if (a === 'reset') { stop(); go(0); }
+      if (a === 'quiz') { V.quiz = !V.quiz; b.classList.toggle('on', V.quiz); stop(); if (pn.count) go(pn.idx || 0); }
+      if (a === 'play') {
+        if (V.timer) { stop(); return; }
+        if ((pn.idx || 0) >= pn.count() - 1) go(0);
+        const spd = +$('.spd').value;
+        V.timer = setInterval(() => { if ((V.cur.idx || 0) >= V.cur.count() - 1) { stop(); return; } go((V.cur.idx || 0) + 1); }, [0, 2600, 1800, 1200, 800, 450][spd]);
+        sync();
+      }
+    });
+    $('.scrub').addEventListener('input', e => { stop(); go(+e.target.value); });
+    // Recompute everything after the data or query was edited.
+    V.refresh = () => { panes.forEach(pn => { pn.ready = null; pn.idx = 0; }); SQ.fillSamples(card); select(0); };
+
+    // Start when the visualiser scrolls into view (examples are open on page load).
+    V.cur = panes[0]; sync();
+    panes[0].el.innerHTML = '<div class="loading">Waiting to load PostgreSQL…</div>';
+    if (!opts.lazy) select(0);
+    else { const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) { io.disconnect(); select(0); } }, { rootMargin: '300px' }); io.observe(host); }
+    return V;
+  };
+
+  function engineMsg() {
+    const E = SQ.engine;
+    return E.state === 'ready' ? 'Running the stage queries…' : `Loading PostgreSQL ${E.state === 'loading' ? '(PGlite WASM, about 3 MB, cached after the first load)' : ''}…`;
+  }
+  function onceReady(pn, fn) {
+    if (!pn.ready) { pn.el.innerHTML = `<div class="loading">${engineMsg()}</div>`; pn.ready = fn().catch(e => { pn.el.innerHTML = SQ.errHTML(e); pn.failed = true; }); }
+    return pn.ready;
+  }
+
+  // Code panel with highlighted line ranges
+  function codeHTML(sql, cur, past) {
+    return '<div class="viz-code">' + sql.split('\n').map((l, i) => {
+      const n = i + 1;
+      const c = cur && n >= cur[0] && n <= cur[1] ? 'cur' : (past && past.some(r => r && n >= r[0] && n <= r[1]) ? 'past' : '');
+      return `<div class="row ${c}"><span class="n">${n}</span><span class="c">${SQ.hl(l) || ' '}</span></div>`;
+    }).join('') + '</div>';
+  }
+
+  // ---------------------------------------------------------------- Pipeline
+  function pipelinePane(V) {
+    const pn = { label: 'Pipeline', unit: 'stage', idx: 0 };
+    pn.count = () => (pn.res && pn.res.stages.length) || 0;
+    pn.activate = () => onceReady(pn, async () => {
+      const card = V.card;
+      pn.notes = card.sql === SQC.cleanCode(card.p.sql).trim() ? SQC.splitNotes(card.p.sql) : null;
+      pn.res = await SQC.pipeline(card.p.stages && card.sql !== SQC.cleanCode(card.p.sql).trim() ? Object.assign({}, card.p, { stages: null }) : card.p, card.sql, card.run);
+      if (pn.res.unsupported) { pn.el.innerHTML = `<div class="callout"><div class="callout-title">No pipeline for this query</div>${esc(pn.res.unsupported)}</div>`; return; }
+      pn.el.innerHTML = `<div class="stages"></div><div class="viz-main"><div data-r="code"></div><div data-r="now"></div></div><div class="stage-out"></div>`;
+      pn.el.querySelector('.stages').addEventListener('click', e => { const c = e.target.closest('.stage-chip[data-i]'); if (c) V.go(+c.dataset.i); });
+      pn.el.addEventListener('click', e => {
+        const b = e.target.closest('[data-q]'); if (!b) return;
+        const st = pn.res.stages[pn.idx];
+        if (b.dataset.q === 'reveal') { pn.revealed = pn.idx; pn.show(pn.idx); }
+        if (b.dataset.q === 'check') {
+          const v = +pn.el.querySelector('.quiz input').value, ans = quizAnswer(st);
+          const msg = pn.el.querySelector('.quiz .m');
+          if (v === ans) { msg.innerHTML = '<span class="ok-msg">✓ Right!</span>'; pn.revealed = pn.idx; setTimeout(() => pn.show(pn.idx), 500); }
+          else msg.innerHTML = `<span class="bad-msg">✗ Not ${v}. Look at the clause again.</span>`;
+        }
+      });
+    });
+    const quizAnswer = st => st.groups != null ? st.groups : SQC.liveRows(st).length;
+    pn.show = i => {
+      if (!pn.res || pn.res.unsupported) return;
+      const S = pn.res.stages, st = S[i];
+      // chips
+      let chips;
+      if (pn.res.authored) chips = S.map((s, k) => `<span class="stage-chip ${k === i ? 'cur' : k < i ? 'done' : ''}" data-i="${k}">${esc(s.name)}</span>`).join('<i>→</i>');
+      else {
+        chips = ORDER.map(name => {
+          const ks = S.map((s, k) => KEYMAP[s.key] === name ? k : -1).filter(k => k >= 0);
+          if (!ks.length) return `<span class="stage-chip skip" title="this query has no ${name}">${name}</span>`;
+          return ks.map(k => `<span class="stage-chip ${k === i ? 'cur' : k < i ? 'done' : ''}" data-i="${k}" title="${esc(S[k].name)}">${esc(S[k].name)}</span>`).join('<i>→</i>');
+        }).join('<i>→</i>');
+      }
+      pn.el.querySelector('.stages').innerHTML = chips;
+      pn.el.querySelector('[data-r=code]').innerHTML = codeHTML(V.card.sql, st.range, S.slice(0, i).map(s => s.range));
+      // now box
+      let why = '';
+      if (pn.notes && st.range) {
+        const ls = pn.notes.filter(l => l.n >= st.range[0] && l.n <= st.range[1] && l.note && !l.auto);
+        if (ls.length) why = `<div class="now-why"><b>Why this line:</b> ${ls.map(l => l.note).join(' ')}</div>`;
+      }
+      const clause = st.range ? V.card.sql.split('\n').slice(st.range[0] - 1, st.range[1]).join(' ').replace(/\s+/g, ' ').trim() : '';
+      pn.el.querySelector('[data-r=now]').innerHTML = `<div class="viz-now"><div class="now-line"><b>${esc(st.name)}</b>${clause ? ' · ' + esc(SQC.short(clause, 80)) : ''}</div><div class="now-note">${st.note || ''}</div>${why}</div>`;
+      // table
+      const hidden = V.quiz && pn.revealed !== i;
+      let out = '';
+      const legend = [];
+      if (st.keep) legend.push('<span class="l-gone">removed by this stage</span>');
+      if (st.keep && st.keep.includes('unknown')) legend.push('<span class="l-unk">removed: condition was NULL</span>');
+      if (st.hl && st.hl.some(Boolean)) legend.push('<span class="l-new">new / computed column</span>');
+      if (st.grp) legend.push('<span class="l-grp">one band = one group</span>');
+      if (legend.length) out += `<div class="legend">${legend.join('')}</div>`;
+      if (st.grp && !hidden) {
+        const g = new Map(); st.grp.forEach((x, k) => { if (!g.has(x)) g.set(x, { key: st.gkey ? st.gkey[k] : x, n: 0 }); g.get(x).n++; });
+        out += `<div class="groups-legend">${[...g].map(([x, v]) => `<span style="background:var(--g${(x - 1) % 8});border-color:var(--gb${(x - 1) % 8})">${esc(v.key)} · ${v.n} row${v.n > 1 ? 's' : ''}</span>`).join('')}</div>`;
+      }
+      if (V.quiz && pn.revealed !== i) out += `<div class="quiz">🎯 ${st.groups != null ? 'How many groups does this stage make?' : 'How many rows come out of this stage?'} <input type="number" min="0"> <button class="btn sm" data-q="check">Check</button> <button class="btn sm" data-q="reveal">Reveal</button> <span class="m"></span></div>`;
+      out += `<div class="${hidden ? 'blurred' : ''}">${SQ.table(st, { keep: st.keep, grp: st.grp, gkey: st.gkey, hl: st.hl })}</div>`;
+      const live = SQC.liveRows(st).length;
+      out += `<div class="rt-cap">${hidden ? '' : `${st.rows.length} row(s) in, ${live} row(s) out${st.groups != null ? ` · ${st.groups} group(s)` : ''}`} · <a href="#" data-sql="1">show the stage query</a></div><pre class="codeblock" hidden>${SQ.hl(st.sql.trim())}</pre>`;
+      const so = pn.el.querySelector('.stage-out');
+      so.innerHTML = out;
+      so.querySelector('[data-sql]').addEventListener('click', e => { e.preventDefault(); const pre = so.querySelector('pre'); pre.hidden = !pre.hidden; });
+    };
+    return pn;
+  }
+
+  // ---------------------------------------------------------------- Join view
+  function joinPane(V) {
+    const pn = { label: 'Join view', unit: 'left row', idx: 0 };
+    pn.count = () => pn.jv ? pn.jv.left.rows.length + 1 : 0;
+    pn.activate = () => onceReady(pn, async () => {
+      pn.jv = await SQC.joinView(V.card.sql, V.card.run);
+      if (!pn.jv) { pn.el.innerHTML = '<div class="muted">This query has no simple join to draw.</div>'; pn.count = () => 0; return; }
+      const { plan, left, right, trap } = pn.jv;
+      const hide = r => ({ cols: r.cols.slice(1), rows: r.rows.map(x => x.slice(1)) });
+      let h = `<div class="now-line"><b>${esc(plan.j.type)} JOIN</b> · <code>${esc(SQC.short(plan.j.cond, 70))}</code></div>
+        <div class="viz-now" data-r="note" style="margin:.4rem 0 .7rem"></div>
+        <div class="jv"><div class="side l"><div class="st-name">${esc(plan.L.alias)} (left)</div>${SQ.table(hide(left))}</div><svg></svg>
+        <div class="side r"><div class="st-name">${esc(plan.R.alias)} (right)</div>${SQ.table(hide(right))}</div></div>
+        <div class="jv-sum" data-r="sum"></div>`;
+      if (trap) {
+        const same = SQC.compare(trap.whereRes, trap.onRes, false).ok;
+        h += `<div class="callout ${same ? 'tip' : 'trap'}"><div class="callout-title">The ON vs WHERE trap — ${same ? 'checked, and this query is safe' : 'this query falls into it'}</div>
+          <p>The WHERE clause <code>${esc(SQC.short(trap.where, 60))}</code> tests columns of <b>${esc(plan.R.alias)}</b>, the right side of a LEFT JOIN. For a left row with no match those columns are NULL, so a plain test on them is NULL (not TRUE) and WHERE throws the row away — the LEFT JOIN quietly becomes an INNER JOIN. ${same ? 'Here both versions give the same rows (the condition copes with the NULL-filled rows), but check the comparison:' : '<b>Here the two versions really differ:</b>'}</p>
+          <div class="grid2"><div><div class="rt-cap"><b>Filter in WHERE</b> → ${trap.whereRes.rows.length} row(s)</div>${SQ.table(trap.whereRes)}</div>
+          <div><div class="rt-cap"><b>Filter moved into ON</b> → ${trap.onRes.rows.length} row(s)</div>${SQ.table(trap.onRes)}</div></div>
+          <p class="small muted">Which one is right depends on the question: “customers with a paid order” wants WHERE (or an INNER JOIN); “every customer, plus their paid orders if any” wants ON. If you did mean to filter, write <code>INNER JOIN</code> so the intent is visible.</p></div>`;
+      }
+      pn.el.innerHTML = h;
+      const draw = () => drawLines(pn);
+      pn.draw = draw;
+      window.addEventListener('resize', draw);
+    });
+    pn.show = i => {
+      if (!pn.jv) return;
+      const { left, right, pairs, plan } = pn.jv;
+      const nL = left.rows.length, all = i >= nL;
+      const lr = [...pn.el.querySelectorAll('.side.l tbody tr')], rr = [...pn.el.querySelectorAll('.side.r tbody tr')];
+      const matchedR = new Set(pairs.filter(x => x[0] !== null && x[1] !== null).map(x => x[1]));
+      lr.forEach((tr, k) => {
+        const m = pairs.filter(x => x[0] === k + 1 && x[1] !== null).length;
+        tr.classList.toggle('hot', !all && k === i);
+        tr.classList.toggle('nomatch', m === 0);
+        const last = tr.lastElementChild;
+        if (!tr.querySelector('.fan')) { const td = document.createElement('td'); td.className = 'fan'; tr.appendChild(td); }
+        tr.querySelector('.fan').textContent = (all || k <= i) ? (m === 0 ? (plan.j.type.match(/LEFT|FULL/) ? '→ NULLs' : '✗ dropped') : m > 1 ? `×${m}` : '×1') : '';
+        void last;
+      });
+      const curR = new Set(all ? [] : pairs.filter(x => x[0] === i + 1 && x[1] !== null).map(x => x[1]));
+      rr.forEach((tr, k) => { tr.classList.toggle('hot', curR.has(k + 1)); tr.classList.toggle('nomatch', all && !matchedR.has(k + 1)); });
+      const note = pn.el.querySelector('[data-r=note]');
+      if (all) {
+        const unR = right.rows.length - matchedR.size, unL = lr.filter(tr => tr.classList.contains('nomatch')).length;
+        note.innerHTML = `<b>All pairs.</b> ${pairs.length} output row(s) from ${nL} left × ${right.rows.length} right rows. ` +
+          (unL ? `${unL} left row(s) had no match → ${plan.j.type.match(/LEFT|FULL/) ? 'kept once with NULLs on the right' : 'dropped'}. ` : '') +
+          (unR ? `${unR} right row(s) never matched → ${plan.j.type.match(/RIGHT|FULL/) ? 'kept with NULLs on the left' : 'not in the result'}.` : '');
+      } else {
+        const m = pairs.filter(x => x[0] === i + 1 && x[1] !== null).map(x => x[1]);
+        const vals = left.rows[i].slice(1).map(v => v === null ? 'NULL' : v).join(', ');
+        note.innerHTML = `Left row ${i + 1} <code>(${esc(vals)})</code>: ` + (m.length === 0
+          ? `no right row makes the ON condition TRUE → ${plan.j.type.match(/LEFT|FULL/) ? '<b>kept once, with NULLs</b> in every right-side column.' : '<b>dropped</b> (inner join).'}`
+          : `matches right row${m.length > 1 ? 's' : ''} ${m.join(', ')} → <b>${m.length} output row${m.length > 1 ? 's' : ''}</b>${m.length > 1 ? ' (fan-out: this left row is repeated)' : ''}.`);
+      }
+      pn.el.querySelector('[data-r=sum]').innerHTML = `Result: <b>${pairs.length}</b> row(s). Left rows: ${nL}, right rows: ${right.rows.length}.`;
+      pn.cur = all ? null : i + 1;
+      requestAnimationFrame(() => drawLines(pn));
+    };
+    return pn;
+  }
+  function drawLines(pn) {
+    if (!pn.jv || pn.el.hidden) return;
+    const box = pn.el.querySelector('.jv'), svg = box.querySelector('svg');
+    const b = box.getBoundingClientRect();
+    const lr = [...box.querySelectorAll('.side.l tbody tr')], rr = [...box.querySelectorAll('.side.r tbody tr')];
+    const lSide = box.querySelector('.side.l').getBoundingClientRect(), rSide = box.querySelector('.side.r').getBoundingClientRect();
+    const x1 = Math.min(lSide.right, lSide.left + box.querySelector('.side.l table').getBoundingClientRect().width) - b.left, x2 = rSide.left - b.left;
+    let s = '';
+    for (const [l, r] of pn.jv.pairs) {
+      if (l === null || r === null || !lr[l - 1] || !rr[r - 1]) continue;
+      const a = lr[l - 1].getBoundingClientRect(), c = rr[r - 1].getBoundingClientRect();
+      const y1 = a.top + a.height / 2 - b.top, y2 = c.top + c.height / 2 - b.top;
+      const on = pn.cur === l, dim = pn.cur != null && !on;
+      s += `<path d="M${x1},${y1} C${x1 + 30},${y1} ${x2 - 30},${y2} ${x2},${y2}" fill="none" stroke="${on ? '#4f46e5' : '#9aa3b8'}" stroke-width="${on ? 2.4 : 1.3}" opacity="${dim ? 0.25 : 0.9}"/>`;
+      s += `<circle cx="${x1}" cy="${y1}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/><circle cx="${x2}" cy="${y2}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/>`;
+    }
+    svg.innerHTML = s;
+  }
+
+  // ---------------------------------------------------------------- NULL view
+  const T = v => `<td class="${v === 'TRUE' ? 'T' : v === 'FALSE' ? 'F' : 'U'}">${v}</td>`;
+  function truthTables() {
+    const vals = ['TRUE', 'FALSE', 'NULL'];
+    const and = (a, b) => a === 'FALSE' || b === 'FALSE' ? 'FALSE' : a === 'TRUE' && b === 'TRUE' ? 'TRUE' : 'NULL';
+    const or = (a, b) => a === 'TRUE' || b === 'TRUE' ? 'TRUE' : a === 'FALSE' && b === 'FALSE' ? 'FALSE' : 'NULL';
+    const grid = (name, f) => `<table><tr><th>${name}</th>${vals.map(v => `<th>${v}</th>`).join('')}</tr>${vals.map(a => `<tr><th>${a}</th>${vals.map(b => T(f(a, b))).join('')}</tr>`).join('')}</table>`;
+    return `<div class="tv">${grid('AND', and)}${grid('OR', or)}<table><tr><th>x</th><th>NOT x</th></tr>${vals.map(v => `<tr><th>${v}</th>${T(v === 'NULL' ? 'NULL' : v === 'TRUE' ? 'FALSE' : 'TRUE')}</tr>`).join('')}</table>
+      <table><tr><th>expression</th><th>result</th></tr><tr><td>NULL = NULL</td>${T('NULL')}</tr><tr><td>NULL &lt;&gt; 1</td>${T('NULL')}</tr><tr><td>NULL IS NULL</td>${T('TRUE')}</tr><tr><td>NULL IS DISTINCT FROM 1</td>${T('TRUE')}</tr><tr><td>1 IN (1, NULL)</td>${T('TRUE')}</tr><tr><td>2 IN (1, NULL)</td>${T('NULL')}</tr><tr><td>2 NOT IN (1, NULL)</td>${T('NULL')}</tr></table></div>
+      <p class="small muted">WHERE, HAVING, JOIN … ON and CASE WHEN keep a row only when the condition is <b>TRUE</b>. FALSE and NULL (unknown) both drop it. CHECK constraints are the odd one out: they reject only FALSE, so NULL passes.</p>`;
+  }
+  function nullPane(V) {
+    const pn = { label: 'NULLs', unit: 'row', idx: 0 };
+    const cfg = V.card.p.nulls;
+    pn.count = () => pn.res ? pn.res.rows.length : 0;
+    pn.activate = () => onceReady(pn, async () => {
+      let h = `<div class="sec-h" style="margin-top:0">Three-valued logic</div>${truthTables()}`;
+      if (cfg) {
+        pn.res = await V.card.run(SQC.nullSql(cfg));
+        pn.nx = cfg.exprs.length;
+        h += `<div class="sec-h">This problem's conditions, evaluated by PostgreSQL row by row</div>${cfg.note ? `<p>${cfg.note}</p>` : ''}<div class="viz-now" data-r="note" style="margin-bottom:.6rem"></div><div data-r="tbl"></div>`;
+      }
+      pn.el.innerHTML = h;
+    });
+    pn.show = i => {
+      if (!pn.res) return;
+      const n = pn.res.cols.length, first = n - pn.nx;
+      pn.el.querySelector('[data-r=tbl]').innerHTML = SQ.table(pn.res, { cur: i, cellCls: (r, j, v) => j >= first ? (v === 'TRUE' ? 'T' : v === 'FALSE' ? 'F' : 'U') : '' });
+      const row = pn.res.rows[i];
+      pn.el.querySelector('[data-r=note]').innerHTML = `Row ${i + 1} <code>(${esc(row.slice(0, first).map(v => v === null ? 'NULL' : v).join(', '))})</code>: ` +
+        cfg.exprs.map((e, k) => `<code>${esc(SQC.short(e, 60))}</code> → <b class="${row[first + k] === 'TRUE' ? 'ok-msg' : 'bad-msg'}">${row[first + k]}</b>`).join('; ') +
+        '. A filter keeps the row only where the value is TRUE.';
+    };
+    return pn;
+  }
+
+  // ---------------------------------------------------------------- Edit & run
+  function editPane(V) {
+    const pn = { label: '✎ Edit & run', idx: 0 };
+    pn.activate = () => {
+      if (pn.built) return Promise.resolve();
+      pn.built = true;
+      const card = V.card;
+      pn.el.innerHTML = `<p class="small muted" style="margin-top:0">Change the data or the query, then run it. The result is checked against the expected output (row order is ignored unless the problem needs ORDER BY). “Visualise” rebuilds every tab from your version.</p>
+        <div class="grid2"><div><div class="st-name">Data (CREATE + INSERT)</div><textarea class="ed" data-e="setup" spellcheck="false" style="min-height:200px"></textarea></div>
+        <div><div class="st-name">Query</div><textarea class="ed" data-e="sql" spellcheck="false" style="min-height:200px"></textarea></div></div>
+        <div class="ed-row"><button class="btn primary" data-e="run">▶ Run my query</button><button class="btn" data-e="viz">Visualise my version</button><button class="btn sm" data-e="reset">↺ Restore original</button></div>
+        <div data-e="out"></div>`;
+      const ta = k => pn.el.querySelector(`[data-e=${k}]`);
+      ta('setup').value = card.setup; ta('sql').value = card.sql;
+      pn.el.addEventListener('click', e => {
+        const b = e.target.closest('button[data-e]'); if (!b) return;
+        const out = ta('out');
+        if (b.dataset.e === 'run') {
+          card.setup = ta('setup').value;
+          out.innerHTML = `<div class="loading">${engineMsg()}</div>`;
+          const sql = ta('sql').value;
+          const changedData = card.setup.trim() !== ((card.p.schema || '').trim() + '\n\n' + (card.p.data || '').trim()).trim();
+          card.run(sql).then(r => {
+            const ordered = card.p.ordered !== undefined ? card.p.ordered : SQC.endsWithOrderBy(card.p.sql);
+            out.innerHTML = (changedData ? '<p class="small muted">You changed the data, so the stored expected output may no longer apply — here is the comparison anyway.</p>' : '') + SQ.diffHTML(r, SQC.parseExpected(card.p.expected), ordered);
+          }).catch(err => { out.innerHTML = SQ.errHTML(err); });
+        }
+        if (b.dataset.e === 'viz') { card.setup = ta('setup').value; card.sql = ta('sql').value.trim(); V.refresh(); }
+        if (b.dataset.e === 'reset') {
+          card.setup = (card.p.schema || '').trim() + '\n\n' + (card.p.data || '').trim(); card.sql = SQC.cleanCode(card.p.sql).trim();
+          ta('setup').value = card.setup; ta('sql').value = card.sql; out.innerHTML = ''; V.refresh(); V.select(V.panes.length - 1);
+        }
+      });
+      return Promise.resolve();
+    };
+    return pn;
+  }
+})();

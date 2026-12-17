@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+// tools/verify.js — the publish gate. Nothing is committed unless this passes.
+//
+// For every problem in assets/data/*.js it:
+//   1. checks that every solution line has a "--> note" (only bare ")" / ";" lines are exempt)
+//   2. builds the problem's tables in a fresh schema in PGlite (real PostgreSQL, WASM, under Node)
+//   3. runs the solution and compares it with the stored expected output
+//      (order-sensitive when the problem says `ordered` or the query ends in ORDER BY)
+//   4. runs every pipeline stage (automatic or authored); every stage needs a note, and the
+//      last automatic stage must equal the real result
+//   5. runs the join view / NULL view queries, every "try it" answer, every extra check,
+//      and every "wrong query" that is supposed to fail (it must fail with the stated error)
+//   6. checks that every page references only problems that exist, and every problem is on a page
+//
+// Usage: node tools/verify.js [filter]      (filter = substring of a problem id)
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const SQC = require('../assets/js/core.js');
+
+const ROOT = path.join(__dirname, '..');
+const filter = process.argv[2] || '';
+
+function loadItems() {
+  const items = [];
+  const SQ = { add: d => items.push(d) };
+  const dir = path.join(ROOT, 'assets/data');
+  for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.js')).sort()) {
+    const code = fs.readFileSync(path.join(dir, f), 'utf8');
+    const before = items.length;
+    vm.runInNewContext(code, { SQ, window: { SQ }, String, console }, { filename: f });
+    for (let i = before; i < items.length; i++) items[i]._file = f;
+  }
+  return items;
+}
+
+function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n'); }
+
+(async () => {
+  const { PGlite } = await import('@electric-sql/pglite');
+  const t0 = Date.now();
+  const db = new PGlite({ parsers: SQC.PARSERS });
+  await db.exec(`SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET IntervalStyle = 'postgres'`);
+  const items = loadItems();
+  const ids = new Set();
+  let fail = 0, pass = 0, stagesRun = 0, queriesRun = 0;
+  const errs = [];
+
+  for (const p of items) {
+    if (filter && !p.id.includes(filter)) continue;
+    const problems = [];
+    const bad = m => problems.push(m);
+    if (ids.has(p.id)) bad('duplicate id');
+    ids.add(p.id);
+    for (const f of ['id', 'group', 'title', 'prompt', 'idea', 'sql']) if (!p[f]) bad(`missing field "${f}"`);
+    if (!p.expected && !p.noExpected) bad('missing expected output');
+
+    // 1. every line explained
+    const lines = SQC.splitNotes(p.sql || '');
+    for (const l of lines) if (l.missing) bad(`line ${l.n} has no "-->" explanation: ${l.code.trim()}`);
+    for (const s of p.stages || []) if (!s.note) bad(`stage "${s.name}" has no note`);
+
+    const schema = 'p_' + p.id.replace(/\W/g, '_');
+    const setup = (p.schema || '') + '\n' + (p.data || '');
+    const run = async (sql, opts = {}) => {
+      queriesRun++;
+      await db.exec(SQC.setupSQL(schema, setup));
+      if (opts.before) await db.exec(opts.before);
+      if (opts.after) await db.exec(p.sql);
+      return SQC.toResult(await db.exec(sql, { rowMode: 'array' }));
+    };
+    const tryRun = async (label, fn) => { try { return await fn(); } catch (e) { bad(`${label}: ${e.message}`); return null; } };
+
+    // 3. solution vs expected
+    const expected = SQC.parseExpected(p.expected);
+    const ordered = p.ordered !== undefined ? p.ordered : SQC.endsWithOrderBy(p.sql || '');
+    const res = await tryRun('solution failed', () => run(p.sql));
+    if (res && expected) {
+      const c = SQC.compare(res, expected, ordered);
+      if (!c.ok) bad(`solution output differs from expected${c.msg ? ' — ' + c.msg : ''}\n    missing:\n${fmtRows(c.missing)}\n    extra:\n${fmtRows(c.extra)}`);
+    }
+    // 4. pipeline
+    if (res && p.pipeline !== false) {
+      const pl = await tryRun('pipeline failed', () => SQC.pipeline(p, p.sql, run));
+      if (pl) {
+        if (pl.unsupported) bad(`no pipeline: ${pl.unsupported} Add stages: [...] or pipeline: false.`);
+        for (const st of pl.stages) {
+          stagesRun++;
+          if (!st.note) bad(`stage ${st.name} has no note`);
+          if (st.key === 'distinct' && st.check !== SQC.liveRows(st).length) bad(`DISTINCT stage kept ${SQC.liveRows(st).length} rows, real DISTINCT gives ${st.check}`);
+        }
+        if (!pl.unsupported && !pl.authored && pl.final) {
+          const fin = { cols: pl.final.cols, rows: SQC.liveRows(pl.final) };
+          const c = SQC.compare(fin, res, ordered && pl.final.key !== 'select');
+          if (!c.ok) bad(`last pipeline stage (${pl.final.name}) does not equal the real result${c.msg ? ' — ' + c.msg : ''}\n    missing:\n${fmtRows(c.missing)}\n    extra:\n${fmtRows(c.extra)}`);
+        }
+      }
+    }
+    // 5. views, try-its, checks, wrong queries
+    if (p.join !== false && SQC.joinPlan(p.sql || '')) await tryRun('join view failed', () => SQC.joinView(p.sql, run));
+    if (p.nulls) await tryRun('NULL view failed', () => run(SQC.nullSql(p.nulls)));
+    for (const [i, t] of (p.tryit || []).entries()) {
+      if (!t.sql) continue;
+      const r = await tryRun(`try-it ${i + 1} failed`, () => run(t.sql));
+      if (r && t.expected) {
+        const o = t.ordered !== undefined ? t.ordered : SQC.endsWithOrderBy(t.sql);
+        const c = SQC.compare(r, SQC.parseExpected(t.expected), o);
+        if (!c.ok) bad(`try-it ${i + 1} output differs${c.msg ? ' — ' + c.msg : ''}\n    missing:\n${fmtRows(c.missing)}\n    extra:\n${fmtRows(c.extra)}`);
+      } else if (r && !t.expected) bad(`try-it ${i + 1} has sql but no expected output`);
+    }
+    for (const [i, c] of (p.checks || []).entries()) {
+      const r = await tryRun(`check ${i + 1} (${c.label || ''}) failed`, () => run(c.sql, { before: c.before }));
+      if (r && c.expected) {
+        const o = c.ordered !== undefined ? c.ordered : SQC.endsWithOrderBy(c.sql);
+        const cmp = SQC.compare(r, SQC.parseExpected(c.expected), o);
+        if (!cmp.ok) bad(`check ${i + 1} (${c.label || ''}) output differs${cmp.msg ? ' — ' + cmp.msg : ''}\n    missing:\n${fmtRows(cmp.missing)}\n    extra:\n${fmtRows(cmp.extra)}`);
+      }
+    }
+    for (const [i, w] of (p.wrong || []).entries()) {
+      if (w.expected) { // a wrong query that runs but gives a wrong answer
+        const r = await tryRun(`wrong query ${i + 1} failed to run`, () => run(w.sql, { after: !!w.after }));
+        if (r) { const cmp = SQC.compare(r, SQC.parseExpected(w.expected), SQC.endsWithOrderBy(w.sql)); if (!cmp.ok) bad(`wrong query ${i + 1}: its stated (wrong) output is not what PostgreSQL returns\n    missing:\n${fmtRows(cmp.missing)}\n    extra:\n${fmtRows(cmp.extra)}`); }
+      } else {
+        try { queriesRun++; await run(w.sql, { after: !!w.after }); bad(`wrong query ${i + 1} was supposed to fail but ran`); }
+        catch (e) { if (w.error && !new RegExp(w.error, 'i').test(e.message)) bad(`wrong query ${i + 1} failed with "${e.message}", expected /${w.error}/`); }
+      }
+    }
+    if (problems.length) { fail++; errs.push(`✗ ${p.id} (${p._file})\n  - ${problems.join('\n  - ')}`); }
+    else pass++;
+  }
+
+  // 6. pages ↔ problems
+  if (!filter) {
+    const used = new Set();
+    for (const f of fs.readdirSync(ROOT).filter(f => f.endsWith('.html'))) {
+      const html = fs.readFileSync(path.join(ROOT, f), 'utf8');
+      for (const m of html.matchAll(/data-id="([^"]+)"/g)) { used.add(m[1]); if (!ids.has(m[1])) { fail++; errs.push(`✗ ${f}: data-id="${m[1]}" does not exist`); } }
+      for (const m of html.matchAll(/data-group="([^"]+)"/g)) {
+        const inG = items.filter(p => p.group === m[1]);
+        if (!inG.length) { fail++; errs.push(`✗ ${f}: data-group="${m[1]}" has no problems`); }
+        inG.forEach(p => used.add(p.id));
+      }
+      for (const m of html.matchAll(/<(?:link|script)[^>]+(?:href|src)="(assets\/[^"?]+)(\?v=\d+)?"/g)) {
+        if (!fs.existsSync(path.join(ROOT, m[1]))) { fail++; errs.push(`✗ ${f}: missing asset ${m[1]}`); }
+        if (!m[2]) { fail++; errs.push(`✗ ${f}: asset ${m[1]} has no ?v= cache-buster`); }
+      }
+    }
+    for (const p of items) if (!used.has(p.id)) { fail++; errs.push(`✗ ${p.id}: not shown on any page (group "${p.group}")`); }
+  }
+
+  if (errs.length) console.log(errs.join('\n\n') + '\n');
+  console.log(`${fail ? 'FAILED' : 'OK'} — ${pass} problems passed, ${fail} failure(s); ${stagesRun} stages, ${queriesRun} queries in ${((Date.now() - t0) / 1000).toFixed(1)}s (PGlite ${(await db.query('show server_version')).rows[0].server_version})`);
+  process.exit(fail ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(2); });

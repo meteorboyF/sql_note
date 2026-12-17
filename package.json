@@ -1,0 +1,7 @@
+{
+  "name": "sql-note",
+  "private": true,
+  "description": "SQL interview-prep notes. Static site; package.json only exists for tools/verify.js.",
+  "scripts": { "verify": "node tools/verify.js" },
+  "devDependencies": { "@electric-sql/pglite": "0.6.3" }
+}

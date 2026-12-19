@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 5 · Interview patterns — SQL Notes</title>
+<meta name="description" content="The SQL interview patterns on real PostgreSQL: top-N per group, latest row, dedup, gaps and islands, sessionization, funnels, cohort retention, medians, relational division, growth and running balances.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=5">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 5 · Interview patterns</span>
+<h1>Interview patterns</h1>
+<p class="lead">Most "hard" SQL interview questions are a handful of patterns in different clothes. Recognise the pattern, write it as named steps (CTEs), and the query almost writes itself. Each section gives the recipe, then problems on the shared dataset.</p>
+
+<div class="table-scroll"><table class="tbl">
+<tr><th>The question says…</th><th>Pattern</th><th>Core tool</th></tr>
+<tr><td>"highest / top 3 / latest … per X"</td><td>top-N per group</td><td>ROW_NUMBER / RANK / DENSE_RANK, filter one level up</td></tr>
+<tr><td>"remove duplicates, keep the first"</td><td>dedup</td><td>ROW_NUMBER over the duplicate key, keep rn = 1</td></tr>
+<tr><td>"consecutive", "streak", "ranges"</td><td>gaps &amp; islands</td><td>value − ROW_NUMBER() as a group key</td></tr>
+<tr><td>"sessions", "inactive for 30 minutes"</td><td>sessionization</td><td>LAG flag + running SUM</td></tr>
+<tr><td>"conversion", "step by step"</td><td>funnel</td><td>first time per step, ordered comparisons</td></tr>
+<tr><td>"came back", "cohort"</td><td>retention</td><td>first month via MIN() OVER, count by offset</td></tr>
+<tr><td>"typical", "middle"</td><td>median / percentile</td><td>PERCENTILE_CONT … WITHIN GROUP</td></tr>
+<tr><td>"bought every / all of"</td><td>relational division</td><td>COUNT(DISTINCT) = set size, or double NOT EXISTS</td></tr>
+<tr><td>"compared with last month", "balance"</td><td>growth / running totals</td><td>calendar + LAG; SUM() OVER (ORDER BY)</td></tr>
+</table></div>
+
+<!-- ============================================================== 1 -->
+<h2 id="topn"><span class="secnum">1</span>Top-N per group, latest row, dedup</h2>
+<ol>
+<li><b>Aggregate</b> to the level being ranked (one row per product, per customer …).</li>
+<li><b>Rank</b> inside each group: <code>… OVER (PARTITION BY group ORDER BY value DESC, tie_breaker)</code>.</li>
+<li><b>Filter</b> on the rank in an outer query (or QUALIFY where it exists).</li>
+</ol>
+<p>Pick the function from the tie rule: ROW_NUMBER for "exactly N rows", RANK / DENSE_RANK to keep ties. Dedup is the same recipe with the duplicate key as the partition: keep <code>rn = 1</code>, delete <code>rn &gt; 1</code>.</p>
+<div data-id="t5-top-per-category"></div>
+<h3 class="group-h" id="g-topn">Problems · top-N, latest, dedup</h3>
+<div data-group="t5:topn"></div>
+
+<!-- ============================================================== 2 -->
+<h2 id="islands"><span class="secnum">2</span>Gaps and islands, sessions</h2>
+<pre class="sql">
+-- islands: rows in a run share  value − ROW_NUMBER()
+SELECT MIN(x), MAX(x) FROM (SELECT x, x - ROW_NUMBER() OVER (ORDER BY x) AS grp FROM t) s GROUP BY grp;
+-- gaps: where the next value jumps
+SELECT x + 1, nxt - 1 FROM (SELECT x, LEAD(x) OVER (ORDER BY x) AS nxt FROM t) s WHERE nxt > x + 1;
+-- sessions: flag starts with LAG, number them with a running SUM
+SUM(CASE WHEN t - LAG(t) OVER w <= INTERVAL '30 minutes' THEN 0 ELSE 1 END) OVER (w ROWS UNBOUNDED PRECEDING)
+</pre>
+<div class="callout trap"><div class="callout-title">Duplicates break islands</div><p>The trick needs one row per value: <code>SELECT DISTINCT</code> the days first. For per-user streaks add PARTITION BY user and group by (user, grp). For dates, <code>date − integer</code> is a date in PostgreSQL; elsewhere use <code>DATEADD(day, -rn, d)</code> or <code>DATE_SUB</code>.</p></div>
+<div data-id="t5-streak-days"></div>
+<h3 class="group-h" id="g-islands">Problems · islands and sessions</h3>
+<div data-group="t5:islands"></div>
+
+<!-- ============================================================== 3 -->
+<h2 id="funnel"><span class="secnum">3</span>Funnels and retention</h2>
+<ul>
+<li><b>Funnel</b>: one row per user with the first time of each step (<code>MIN(t) FILTER (WHERE step = …)</code>), then count users whose times increase step by step. Counting each event type on its own measures reach, not conversion.</li>
+<li><b>Retention</b>: reduce to (user, period) pairs, attach the first period with <code>MIN(period) OVER (PARTITION BY user)</code>, count distinct users per (cohort, offset). Ask whether "came back" means the next calendar period or within N days.</li>
+</ul>
+<h3 class="group-h" id="g-funnel">Problems · funnels and retention</h3>
+<div data-group="t5:funnel"></div>
+
+<!-- ============================================================== 4 -->
+<h2 id="stats"><span class="secnum">4</span>Medians and relational division</h2>
+<p><b>Median</b>: <code>PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x)</code> interpolates, <code>PERCENTILE_DISC</code> returns a real value. Without them (MySQL): average the middle row(s) found with ROW_NUMBER and COUNT.</p>
+<p><b>Division</b> ("customers who bought <i>all</i> products in X"): filter to the target set, GROUP BY the candidate, <code>HAVING COUNT(DISTINCT item) = (SELECT COUNT(*) FROM target)</code>. The double NOT EXISTS form reads "there is no target item they did not buy"; the two disagree only when the target set is empty.</p>
+<h3 class="group-h" id="g-stats">Problems · medians and division</h3>
+<div data-group="t5:stats"></div>
+
+<!-- ============================================================== 5 -->
+<h2 id="growth"><span class="secnum">5</span>Growth and running balances</h2>
+<ul>
+<li>Period-over-period: build a calendar first (<code>generate_series</code>, Tier 3) so empty periods have a row, then <code>LAG</code>. Guard the division with <code>NULLIF(prev, 0)</code> and multiply by <code>100.0</code>.</li>
+<li>Balances (stock, account, head count): a running <code>SUM(signed_change) OVER (ORDER BY t)</code>. Use ROWS and a tie-breaker for per-transaction balances, the default RANGE for end-of-day balances.</li>
+</ul>
+<h3 class="group-h" id="g-growth">Problems · growth and balances</h3>
+<div data-group="t5:growth"></div>
+
+<p class="foot">SQL Notes · Tier 5. Every query on this page is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against its expected output before publishing; the recipe snippets in grey boxes are templates, not run. Problems are described in our own words; links go to the original sites.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=4"></script>
+<script src="assets/js/site.js?v=4"></script>
+<script src="assets/js/engine.js?v=4"></script>
+<script src="assets/js/viz.js?v=4"></script>
+<script src="assets/data/shared.js?v=4"></script>
+<script src="assets/data/t5.js?v=4"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

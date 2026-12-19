@@ -31,6 +31,7 @@
     const V = { card, panes: [], cur: null, quiz: false, timer: null };
 
     const panes = [pipelinePane(V)];
+    if (p.window) panes.push(windowPane(V));
     if (p.join !== false && SQC.joinPlan(card.sql)) panes.push(joinPane(V));
     if (p.recursive) panes.push(recursionPane(V));
     if (p.rows) panes.push(rowPane(V));
@@ -271,6 +272,71 @@
       s += `<circle cx="${x1}" cy="${y1}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/><circle cx="${x2}" cy="${y2}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/>`;
     }
     svg.innerHTML = s;
+  }
+
+  // ---------------------------------------------------------------- Window
+  // One step per input row: the row's partition, its frame (or peers / target row) and the value.
+  const FRAME_DEFAULT = 'RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW';
+  function windowPane(V) {
+    const cfg = V.card.p.window;
+    const pn = { label: 'Window', unit: 'row', summaryLast: true, idx: 0, ci: 0 };
+    pn.count = () => pn.wv ? pn.wv.rows.length + 1 : 0;
+    const build = async () => {
+      pn.wv = await SQC.windowView(cfg, V.card.run, pn.ci);
+      const { call, kind, parts, rows } = pn.wv;
+      const nParts = new Set(rows.map(r => r.part)).size;
+      let frameTxt;
+      if (kind === 'rank') frameTxt = `<b>no frame</b>: ${esc(pn.wv.name)} only looks at the row's position in the ordered partition (and at ties).`;
+      else if (kind === 'offset') frameTxt = `<b>no frame</b>: ${esc(pn.wv.name)} reads one other row of the partition, a fixed number of rows away in ORDER BY order.`;
+      else if (parts.frame) frameTxt = `<code>${esc(parts.frame)}</code> (written explicitly).`;
+      else if (parts.order) frameTxt = `<b>default</b> <code>${FRAME_DEFAULT}</code>, because the window has ORDER BY. RANGE means rows that <b>tie</b> with the current row on the ORDER BY columns are inside the frame too.`;
+      else frameTxt = `<b>the whole partition</b> (no ORDER BY, so every row sees every row of its partition).`;
+      let h = '';
+      if (cfg.calls.length > 1) h += `<div class="stages">${cfg.calls.map((c, i) => `<span class="stage-chip ${i === pn.ci ? 'cur' : ''}" data-ci="${i}">${esc(c.label || SQC.short(c.fn + ' OVER (' + c.over + ')', 44))}</span>`).join('')}</div>`;
+      h += `<div class="now-line"><code>${esc(call.fn)} OVER (${esc(call.over)})</code></div>
+        <ul class="wv-spec"><li><b>PARTITION BY</b> ${parts.partition ? `<code>${esc(parts.partition)}</code> → ${nParts} partition(s), drawn as colour bands. Rows never look across a band.` : 'none: the whole input is one partition.'}</li>
+        <li><b>ORDER BY</b> ${parts.order ? `<code>${esc(parts.order)}</code>: the order rows are visited in inside each partition (it does not sort the query's output).` : 'none: rows of a partition have no order.'}</li>
+        <li><b>Frame</b>: ${frameTxt}</li></ul>`;
+      if (cfg.note) h += `<p class="small">${cfg.note}</p>`;
+      h += `<div class="viz-now" data-r="note" style="margin:.4rem 0 .7rem"></div><div data-r="tbl"></div>
+        <p class="small muted">The highlighted rows are computed by PostgreSQL: <code>array_agg(row) OVER (the same window)</code> returns exactly the rows in each frame${kind === 'offset' || kind === 'value' ? `, and <code>${esc(pn.wv.name)}(row …)</code> the row the value came from` : ''}. The input rows come from <code>${esc(SQC.short(cfg.from, 90))}</code>.</p>`;
+      pn.el.innerHTML = h;
+      pn.el.querySelectorAll('[data-ci]').forEach(c => c.addEventListener('click', () => { pn.ci = +c.dataset.ci; pn.idx = 0; pn.el.innerHTML = `<div class="loading">${engineMsg()}</div>`; build().then(() => V.go(0)); }));
+    };
+    pn.activate = () => onceReady(pn, build);
+    pn.show = i => {
+      if (!pn.wv) return;
+      const { rows, cols, kind, call, name } = pn.wv;
+      const all = i >= rows.length, cur = all ? null : rows[i];
+      const label = call.label || SQC.short(call.fn, 28);
+      const posIn = r => rows.filter(x => x.part === r.part && x.rn <= r.rn).length;
+      const lit = new Set(cur ? (kind === 'rank' || kind === 'offset' ? cur.peers : cur.frame) : []);
+      const tbl = { cols: cols.concat([label]), rows: rows.map((r, k) => r.cells.concat([all || k <= i ? r.val : ''])) };
+      const hl = tbl.cols.map((c, j) => j === cols.length);
+      pn.el.querySelector('[data-r=tbl]').innerHTML = SQ.table(tbl, {
+        grp: rows.map(r => r.part), gname: 'partition', gkey: rows.map(r => r.pk === null ? 'NULL' : r.pk), hl,
+        cls: k => { if (all) return ''; const r = rows[k]; return [k === i ? 'cur' : '', r.part !== cur.part ? 'outpart' : '', lit.has(r.rn) && k !== i ? (kind === 'rank' || kind === 'offset' ? 'peer' : 'inframe') : '', kind !== 'rank' && cur.target === r.rn ? 'target' : ''].join(' '); } });
+      const note = pn.el.querySelector('[data-r=note]');
+      if (all) { note.innerHTML = `<b>All ${rows.length} rows.</b> The window function produced one value <b>per row</b>: ${rows.length} rows in, ${rows.length} rows out. Unlike GROUP BY, nothing was collapsed; each row only <i>looked at</i> other rows.`; return; }
+      const v = cur.val === null ? 'NULL' : cur.val;
+      const pos = posIn(cur), pTxt = cur.pk === 'whole table' ? '' : ` of partition <b>${esc(cur.pk === null ? 'NULL' : cur.pk)}</b>`;
+      const ties = cur.peers.length - 1;
+      let t = `Row ${pos}${pTxt}: `;
+      if (kind === 'rank') t += (ties ? `it <b>ties</b> with ${ties} other row(s) on ORDER BY (outlined). ` : 'no ties on ORDER BY. ') + `${esc(name)} = <b>${esc(v)}</b>.` +
+        (ties && name === 'ROW_NUMBER' ? ' ROW_NUMBER still gives tied rows different numbers, and which tied row gets which number is not defined.' : '') +
+        (ties && name === 'RANK' ? ' Tied rows share a rank, and the next rank skips ahead.' : '') + (ties && name === 'DENSE_RANK' ? ' Tied rows share a rank, and the next rank does not skip.' : '');
+      else if (kind === 'offset') t += cur.target ? `${esc(name)} reads row ${posIn(rows.find(x => x.rn === cur.target))} of this partition (outlined) → <b>${esc(v)}</b>.` : `there is no row that far ${name === 'LAG' ? 'back' : 'ahead'} in this partition, so ${esc(name)} returns its default: <b>${esc(v)}</b>.`;
+      else {
+        const fpos = cur.frame.map(rn => posIn(rows.find(x => x.rn === rn)));
+        t += cur.frame.length === 1 ? `the frame is 1 row (row ${fpos[0]}, shaded)` : cur.frame.length ? `the frame is ${cur.frame.length} rows (rows ${fpos.length > 1 && fpos[fpos.length - 1] - fpos[0] === fpos.length - 1 ? fpos[0] + '–' + fpos[fpos.length - 1] : fpos.join(', ')}, shaded)` : 'the frame is empty';
+        t += kind === 'value' ? ` and ${esc(name)} picks ${cur.target ? `row ${posIn(rows.find(x => x.rn === cur.target))} (outlined)` : 'no row'} → <b>${esc(v)}</b>.` : ` → ${esc(SQC.short(call.fn, 40))} = <b>${esc(v)}</b>.`;
+        const pw = pn.wv.parts;
+        if (ties && !pw.frame && pw.order) t += ` Its ORDER BY value ties with ${ties} other row(s), and the default RANGE frame includes all of them, so ${ties > 1 ? 'they all' : 'both'} get the same value.`;
+        if (name === 'LAST_VALUE' && !pw.frame && pw.order) t += ' The default frame ends at the current row (and its ties), which is why LAST_VALUE looks like it returns the row itself.';
+      }
+      note.innerHTML = t;
+    };
+    return pn;
   }
 
   // ---------------------------------------------------------------- Recursion

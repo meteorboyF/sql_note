@@ -52,6 +52,7 @@ ORDER BY customer_id;                               --> Final order.
 6 | 2024-03-10 13:30:00 | purchase
 7 | 2024-03-22 16:10:00 | visit
 9 | 2024-04-02 10:00:00 | purchase`,
+  window: { from: `SELECT customer_id, event_time, event_type FROM events WHERE customer_id IS NOT NULL`, calls: [{ fn: 'ROW_NUMBER()', over: 'PARTITION BY customer_id ORDER BY event_time DESC' }] },
   wrong: [{ sql: `SELECT customer_id, event_time, event_type FROM events WHERE ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY event_time DESC) = 1;`, why: 'Window functions only exist from the SELECT stage on.', error: 'window functions are not allowed in WHERE' }],
   mistakes: [`Ordering by <code>event_id</code> instead of <code>event_time</code>: ids are not in time order in this table (event 20 happened after event 5). "Latest" means the time column.`],
   dialects: [`Snowflake, BigQuery, DuckDB and Databricks have <code>QUALIFY</code>, a filter that runs <b>after</b> window functions: <code>… QUALIFY ROW_NUMBER() OVER (…) = 1</code>. PostgreSQL, MySQL and SQL Server need the subquery. PostgreSQL also has <code>DISTINCT ON</code>.`],

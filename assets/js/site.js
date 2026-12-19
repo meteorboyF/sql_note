@@ -28,8 +28,8 @@
     { href: 't1-core.html', label: '1 · Core & traps' },
     { href: 't2-joins.html', label: '2 · Joins' },
     { href: 't3-subqueries.html', label: '3 · Subqueries & CTEs' },
-    { href: '#', label: '4 · Windows', soon: true },
-    { href: '#', label: '5 · Patterns', soon: true },
+    { href: 't4-windows.html', label: '4 · Windows' },
+    { href: 't5-patterns.html', label: '5 · Patterns' },
     { href: '#', label: '6 · Performance', soon: true },
     { href: '#', label: '7 · Internals', soon: true },
     { href: '#', label: '8 · Modeling', soon: true },
@@ -86,7 +86,7 @@
     const hl = opts.hl || [];
     const grouped = !!opts.grp;
     let h = '<div class="rt-wrap"><table class="rt"><thead><tr>';
-    if (grouped) h += '<th>group</th>';
+    if (grouped) h += `<th>${esc(opts.gname || 'group')}</th>`;
     h += res.cols.map((c, j) => `<th class="${hl[j] ? 'new' : ''}">${esc(c)}</th>`).join('');
     if (opts.keep) h += '<th></th>';
     h += '</tr></thead><tbody>';

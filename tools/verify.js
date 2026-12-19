@@ -109,6 +109,17 @@ function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n')
       if (rv && !rv.parts) bad('recursion view: could not split anchor / recursive part');
     }
     if (p.rows) await tryRun('per-row view failed', () => run(SQC.rowSql(p.rows)));
+    // Window view: every solution with a window function needs one, and each call it draws must
+    // really be in the problem's SQL (solution, try-its or wrong queries), qualifiers aside.
+    if (p.window === undefined && /\bOVER\s*\(/i.test(SQC.blankComments(p.sql || ''))) bad('the solution uses a window function but has no window view (add window: {…} or window: false)');
+    if (p.window) {
+      const pool = SQC.normWin([p.sql, ...(p.tryit || []).map(t => t.sql || ''), ...(p.wrong || []).map(w => w.sql)].join(' '));
+      for (const [ci, c] of p.window.calls.entries()) {
+        if (!c.free && !pool.includes(SQC.normWin(`${c.fn} OVER (${c.over})`))) bad(`window view call ${ci + 1} "${c.fn} OVER (${c.over})" does not appear in the problem's SQL`);
+        const wv = await tryRun(`window view ${ci + 1} failed`, () => SQC.windowView(p.window, run, ci));
+        if (wv && !wv.rows.length) bad(`window view ${ci + 1}: no input rows`);
+      }
+    }
     for (const [i, d] of (p.demos || []).entries()) await tryRun(`demo ${i + 1} (${d.label}) failed`, () => run(d.sql, { after: !!d.after }));
     if (p.nulls) await tryRun('NULL view failed', () => run(SQC.nullSql(p.nulls)));
     for (const [i, t] of (p.tryit || []).entries()) {

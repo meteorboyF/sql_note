@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 4 · Window functions — SQL Notes</title>
+<meta name="description" content="Window functions on real PostgreSQL: ROW_NUMBER vs RANK vs DENSE_RANK, LAG/LEAD, FIRST/LAST_VALUE and the default frame, ROWS vs RANGE vs GROUPS, running totals, QUALIFY — with a row-by-row frame visualiser.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=5">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 4 · Window functions</span>
+<h1>Window functions</h1>
+<p class="lead">A window function computes a value for <b>every row</b> from a set of related rows, its <b>window</b>, without collapsing them the way GROUP BY does. Rankings, previous and next values, running totals, moving averages and "share of the group" are all one line each. Every problem here has a <b>Window</b> tab: it steps through the rows and shows exactly which rows each value was computed from.</p>
+
+<!-- ============================================================== 1 -->
+<h2 id="anatomy"><span class="secnum">1</span>Anatomy of OVER ( )</h2>
+<pre class="sql">
+function(args) OVER (
+  PARTITION BY dept          -- split the rows into independent groups (optional)
+  ORDER BY salary DESC       -- order inside each group (optional, but changes the frame!)
+  ROWS BETWEEN 2 PRECEDING AND CURRENT ROW   -- the frame: which rows of the group (optional)
+)
+</pre>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Part</th><th>Means</th><th>If left out</th></tr>
+<tr><td><code>PARTITION BY</code></td><td>Rows only see rows with the same key. NULL keys form one partition.</td><td>The whole result is one partition.</td></tr>
+<tr><td><code>ORDER BY</code></td><td>The order rows are visited in inside the partition. Needed by ranking, LAG/LEAD and running frames. It does <b>not</b> sort the output.</td><td>No order: every row is a peer (tie) of every other row.</td></tr>
+<tr><td>frame</td><td>The subset of the partition an aggregate or FIRST/LAST/NTH_VALUE sees, relative to the current row.</td><td>With ORDER BY: <code>RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</code> (start up to this row <b>and its ties</b>). Without: the whole partition.</td></tr>
+</table></div>
+<ul>
+<li>Window functions run in the <b>SELECT</b> stage: after FROM, WHERE, GROUP BY and HAVING, before DISTINCT, ORDER BY and LIMIT. So WHERE cannot filter on them, and WHERE <i>changes their input</i>.</li>
+<li>After GROUP BY you can window over the groups: <code>SUM(SUM(x)) OVER ()</code> is the grand total next to each group's total.</li>
+<li>Name a window once and reuse it: <code>… OVER w … WINDOW w AS (PARTITION BY dept ORDER BY salary)</code>.</li>
+</ul>
+<div data-id="t4-rank-ties"></div>
+
+<!-- ============================================================== 2 -->
+<h2 id="ranking"><span class="secnum">2</span>Ranking functions and ties</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Function</th><th>Salaries 150, 120, 120, 95</th><th>Use for</th></tr>
+<tr><td><code>ROW_NUMBER()</code></td><td>1, 2, 3, 4 (tie order undefined)</td><td>exactly N rows, dedup, "the latest row"</td></tr>
+<tr><td><code>RANK()</code></td><td>1, 2, 2, 4</td><td>competition ranking ("joint second")</td></tr>
+<tr><td><code>DENSE_RANK()</code></td><td>1, 2, 2, 3</td><td>"Nth highest distinct value", top N distinct values</td></tr>
+<tr><td><code>NTILE(n)</code></td><td>buckets of equal <b>size</b></td><td>quartiles by row count</td></tr>
+<tr><td><code>PERCENT_RANK()</code>, <code>CUME_DIST()</code></td><td>0 … 1</td><td>relative position</td></tr>
+</table></div>
+<div class="callout trap"><div class="callout-title">Ties and NULLs</div><ul>
+<li>ROW_NUMBER over a non-unique ORDER BY is <b>non-deterministic</b>: add a unique tie-breaker.</li>
+<li>PostgreSQL and Oracle sort NULL as the largest value (first in DESC); MySQL, SQL Server and SQLite as the smallest. Write <code>NULLS LAST</code> when it matters.</li>
+</ul></div>
+<h3 class="group-h" id="g-rank">Problems · ranking</h3>
+<div data-group="t4:rank"></div>
+
+<!-- ============================================================== 3 -->
+<h2 id="offset"><span class="secnum">3</span>LAG and LEAD</h2>
+<p><code>LAG(x, k, default)</code> reads x from k rows <b>before</b> the current row in the partition (k defaults to 1, default to NULL); <code>LEAD</code> reads forward. They ignore the frame. Typical uses: change since the previous period, time between events, "what happened next".</p>
+<ul>
+<li>"Previous row" is not "previous month": missing periods have no row. Build a calendar first (Tier 3) when gaps matter.</li>
+<li>Filter on a LAG/LEAD result one level up. A WHERE in the same query removes rows <b>before</b> LAG sees them.</li>
+</ul>
+<h3 class="group-h" id="g-offset">Problems · LAG / LEAD</h3>
+<div data-group="t4:offset"></div>
+
+<!-- ============================================================== 4 -->
+<h2 id="agg"><span class="secnum">4</span>Aggregates as window functions: running totals</h2>
+<p>Any aggregate becomes a window function with OVER. Without ORDER BY it is the group total on every row; with ORDER BY it becomes a <b>running</b> value, because the default frame stops at the current row.</p>
+<div data-id="t4-running-total"></div>
+<h3 class="group-h" id="g-agg">Problems · window aggregates</h3>
+<div data-group="t4:agg"></div>
+
+<!-- ============================================================== 5 -->
+<h2 id="frames"><span class="secnum">5</span>Frames: ROWS vs RANGE vs GROUPS</h2>
+<pre class="sql">
+{ ROWS | RANGE | GROUPS } BETWEEN start AND end  [ EXCLUDE CURRENT ROW | GROUP | TIES ]
+start/end:  UNBOUNDED PRECEDING | n PRECEDING | CURRENT ROW | n FOLLOWING | UNBOUNDED FOLLOWING
+</pre>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Mode</th><th>Counts</th><th><code>1 PRECEDING</code> means</th><th>Ties with the current row</th></tr>
+<tr><td><code>ROWS</code></td><td>physical rows</td><td>the row just before</td><td>split arbitrarily</td></tr>
+<tr><td><code>RANGE</code></td><td>ORDER BY <b>values</b></td><td>values ≥ current − 1 (works with intervals: <code>INTERVAL '6 days'</code>)</td><td>always included</td></tr>
+<tr><td><code>GROUPS</code></td><td>peer groups (sets of ties)</td><td>the previous distinct value, all its rows</td><td>always included</td></tr>
+</table></div>
+<div class="callout trap"><div class="callout-title">The default frame</div><p>With ORDER BY and no frame you get <b>RANGE</b> … CURRENT ROW, so tied rows get the same running value, and <code>LAST_VALUE</code> returns the current row. Running totals: make the ORDER BY unique or write <code>ROWS</code>. LAST_VALUE: write <code>ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING</code>.</p></div>
+<div class="callout dialect"><div class="callout-title">Dialects</div><p>GROUPS and EXCLUDE: PostgreSQL 11+, SQLite, DuckDB. RANGE with offsets: PostgreSQL 11+, Oracle, MySQL 8, Snowflake; BigQuery numeric only; <b>not SQL Server</b> (densify and use ROWS).</p></div>
+<h3 class="group-h" id="g-frames">Problems · frames</h3>
+<div data-group="t4:frames"></div>
+
+<!-- ============================================================== 6 -->
+<h2 id="value"><span class="secnum">6</span>FIRST_VALUE, LAST_VALUE, NTH_VALUE</h2>
+<p>These read a value from a position <b>in the frame</b> (unlike LAG/LEAD, which ignore it). FIRST_VALUE is safe with the default frame, which always starts at the partition's first row. LAST_VALUE and NTH_VALUE need the frame widened to the whole partition.</p>
+<h3 class="group-h" id="g-value">Problems · value functions</h3>
+<div data-group="t4:value"></div>
+
+<!-- ============================================================== 7 -->
+<h2 id="qualify"><span class="secnum">7</span>Filtering on a window result, and QUALIFY</h2>
+<p>WHERE and HAVING run before window functions, so the standard way to filter on one is a subquery or CTE:</p>
+<pre class="sql">
+SELECT * FROM (
+  SELECT o.*, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY ordered_at DESC) AS rn
+  FROM orders o
+) t
+WHERE rn = 1;
+</pre>
+<p><b>QUALIFY</b> is to window functions what HAVING is to aggregates: a filter evaluated after them, in the same query.</p>
+<pre class="sql">
+SELECT * FROM orders
+QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY ordered_at DESC) = 1;
+</pre>
+<div class="callout dialect"><div class="callout-title">Not runnable here</div><p>QUALIFY exists in Snowflake, BigQuery, Databricks, DuckDB and Teradata. <b>PostgreSQL, MySQL, SQL Server and SQLite do not support it</b>, and this site runs real PostgreSQL, so the QUALIFY snippets on this page are shown but not executed. In an interview, ask which engine; if unsure, write the subquery.</p></div>
+<h3 class="group-h" id="g-filter">Problems · filtering on windows</h3>
+<div data-group="t4:filter"></div>
+
+<h2 id="cheat"><span class="secnum">✓</span>Tier 4 cheat sheet</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Task</th><th>Window</th></tr>
+<tr><td>Top N per group</td><td><code>DENSE_RANK() OVER (PARTITION BY g ORDER BY x DESC)</code>, filter one level up</td></tr>
+<tr><td>Latest row per key</td><td><code>ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, id DESC) = 1</code></td></tr>
+<tr><td>Change vs previous</td><td><code>x - LAG(x) OVER (PARTITION BY k ORDER BY t)</code></td></tr>
+<tr><td>Running total</td><td><code>SUM(x) OVER (ORDER BY t, id)</code> or <code>ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</code></td></tr>
+<tr><td>Last 7 calendar days</td><td><code>RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW</code></td></tr>
+<tr><td>Share of group</td><td><code>x / SUM(x) OVER (PARTITION BY g)</code></td></tr>
+<tr><td>Group's max on each row</td><td><code>MAX(x) OVER (PARTITION BY g)</code>, or FIRST_VALUE for a name</td></tr>
+<tr><td>Last value in group</td><td><code>LAST_VALUE(x) OVER (… ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)</code></td></tr>
+</table></div>
+
+<p class="foot">SQL Notes · Tier 4. Every query on this page is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against its expected output before publishing (the QUALIFY snippets in section 7 are the exception: PostgreSQL has no QUALIFY). Problems are described in our own words; links go to the original sites.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=4"></script>
+<script src="assets/js/site.js?v=4"></script>
+<script src="assets/js/engine.js?v=4"></script>
+<script src="assets/js/viz.js?v=4"></script>
+<script src="assets/data/shared.js?v=4"></script>
+<script src="assets/data/t4.js?v=4"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

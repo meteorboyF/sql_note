@@ -625,6 +625,76 @@
     return `SELECT ${cfg.show || '*'}, ${cfg.exprs.map(e => `(${e.sql || e}) AS "${short(e.label || e.sql || e, 60).replace(/"/g, "'")}"`).join(', ')} FROM ${from}${cfg.order ? ' ORDER BY ' + cfg.order : ''}`;
   }
 
+  // ------------------------------------------------------------------ Window view
+  // cfg {from, calls:[{fn, over, label?}], note?}: `from` returns the rows the window function sees
+  // (columns unqualified), fn is the call without OVER, over is the text inside OVER ( … ).
+  // Frame membership is not simulated: PostgreSQL computes array_agg(_rn) over the same window.
+  const RANKING = ['ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE', 'PERCENT_RANK', 'CUME_DIST'];
+  function overParts(over) {
+    const src = blankComments(over), sig = sigTokens(src);
+    const at = {};
+    sig.forEach((t, i) => {
+      if (t.d !== 0) return;
+      if (t.u === 'PARTITION' && sig[i + 1] && sig[i + 1].u === 'BY') at.p = i;
+      else if (t.u === 'ORDER' && sig[i + 1] && sig[i + 1].u === 'BY') at.o = i;
+      else if ((t.u === 'ROWS' || t.u === 'RANGE' || t.u === 'GROUPS') && at.f === undefined) at.f = i;
+    });
+    const seg = (k, skip) => {
+      if (at[k] === undefined) return '';
+      const nexts = Object.values(at).filter(v => v > at[k]);
+      const e = nexts.length ? Math.min(...nexts) : sig.length;
+      const b = at[k] + skip;
+      return b < e ? src.slice(sig[b].s, sig[e - 1].e).trim() : '';
+    };
+    return { partition: seg('p', 2), order: seg('o', 2), frame: seg('f', 0) };
+  }
+  function fnParts(fn) {
+    const src = blankComments(fn), sig = sigTokens(src);
+    const name = sig[0] ? sig[0].u : '';
+    const open = sig.findIndex(t => t.t === '(');
+    const args = open < 0 ? [] : splitCommas(sig, open + 1, matchParen(sig, open), sig[open].d + 1).map(([x, y]) => src.slice(sig[x].s, sig[y - 1].e).trim());
+    return { name, args };
+  }
+  function windowKind(name) {
+    if (RANKING.includes(name)) return 'rank';
+    if (name === 'LAG' || name === 'LEAD') return 'offset';
+    if (name === 'FIRST_VALUE' || name === 'LAST_VALUE' || name === 'NTH_VALUE') return 'value';
+    return 'agg';
+  }
+  function windowSql(cfg, call) {
+    const { partition, order } = overParts(call.over);
+    const { name, args } = fnParts(call.fn);
+    const kind = windowKind(name);
+    const sortKeys = [partition, order].filter(Boolean).join(', ') || 'true';
+    const inner = `SELECT s.*, row_number() OVER (ORDER BY ${sortKeys}) AS _rn FROM (${cfg.from}) s`;
+    const pw = partition ? `PARTITION BY ${partition}` : '';
+    const peers = order ? `array_agg(_rn) OVER (${pw} ORDER BY ${order} RANGE BETWEEN CURRENT ROW AND CURRENT ROW)` : `array_agg(_rn) OVER (${pw})`;
+    const ex = [`${call.fn} OVER (${call.over}) AS _val`, `${partition ? `dense_rank() OVER (ORDER BY ${partition})` : '1'} AS _part`,
+      `${partition ? (partition.includes(',') ? `ROW(${partition})::text` : `(${partition})::text`) : `'whole table'`} AS _pk`, `${peers} AS _peers`];
+    if (kind === 'agg' || kind === 'value') ex.push(`array_agg(_rn) OVER (${call.over}) AS _frame`);
+    if (kind === 'offset') ex.push(`${name}(_rn${args[1] ? ', ' + args[1] : ''}) OVER (${call.over}) AS _target`);
+    if (kind === 'value') ex.push(`${name}(_rn${name === 'NTH_VALUE' && args[1] ? ', ' + args[1] : ''}) OVER (${call.over}) AS _target`);
+    return `SELECT t.*, ${ex.join(', ')} FROM (${inner}) t ORDER BY _rn`;
+  }
+  const intArr = v => v == null ? [] : String(v).replace(/[{}]/g, '').split(',').filter(x => x !== '' && x !== 'NULL').map(Number);
+  async function windowView(cfg, run, ci = 0) {
+    const call = cfg.calls[ci]; if (!call) return null;
+    const res = await run(windowSql(cfg, call));
+    const ix = c => res.cols.indexOf(c);
+    const meta = ['_rn', '_val', '_part', '_pk', '_peers', '_frame', '_target'];
+    const keep = res.cols.map((c, j) => meta.includes(c) ? -1 : j).filter(j => j >= 0);
+    const rows = res.rows.map(r => {
+      const g = c => ix(c) >= 0 ? r[ix(c)] : undefined;
+      return { rn: +g('_rn'), val: g('_val'), part: +g('_part'), pk: g('_pk'), peers: intArr(g('_peers')),
+        frame: g('_frame') === undefined ? null : intArr(g('_frame')), target: g('_target') == null ? null : +g('_target'), cells: keep.map(j => r[j]) };
+    });
+    const { name } = fnParts(call.fn);
+    return { call, kind: windowKind(name), name, parts: overParts(call.over), cols: keep.map(j => res.cols[j]), rows };
+  }
+  // Text of `fn OVER (over)` with table qualifiers and spacing removed — used by verify to check that a
+  // Window view describes a call that really is in the problem's SQL.
+  const normWin = s => blankComments(s).replace(/\b[a-z_][a-z0-9_]*\./gi, '').replace(/\s+/g, '').toLowerCase();
+
   // ------------------------------------------------------------------ NULL view
   function nullSql(cfg) {
     const from = /^\s*(select|with|values)\b/i.test(cfg.from) ? `(${cfg.from}) AS s` : cfg.from;
@@ -636,5 +706,5 @@
 
   return { tokenize, blankComments, sigTokens, analyze, fmtVal, toResult, PARSERS, parseExpected, compare, endsWithOrderBy,
     splitNotes, cleanCode, lineOf, setupSQL, tablesIn, useShared, schemaFor, pipeline, liveRows, joinPlan, joinView, nullSql, esc, short, key,
-    parseCTEs, splitUnion, recursiveSql, recursionView, rowSql };
+    parseCTEs, splitUnion, recursiveSql, recursionView, rowSql, overParts, fnParts, windowKind, windowSql, windowView, normWin };
 });

@@ -7,7 +7,7 @@
 <meta name="description" content="SQL performance on real PostgreSQL plans: EXPLAIN ANALYZE, scan types, join algorithms, B-tree, GIN and partial indexes, composite indexes and the leftmost-prefix rule, SARGability, sorting and work_mem, statistics, N+1, keyset pagination, partitioning.">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
-<link rel="stylesheet" href="assets/css/style.css?v=6">
+<link rel="stylesheet" href="assets/css/style.css?v=7">
 </head>
 <body>
 <header class="top"></header>
@@ -137,12 +137,12 @@ SELECT … WHERE (created_at, id) > (:last_created_at, :last_id) ORDER BY create
 <p class="foot">SQL Notes · Tier 6. Every query and every plan claim on this page is checked by <code>tools/verify.js</code> on PostgreSQL (PGlite): solutions against their expected output, and each plan variant for the node types its note describes. Plans come from PGlite (PostgreSQL 19 compiled to WebAssembly, single process): there are no parallel workers, and timings are omitted because they vary per run. A production server with other settings and data sizes can choose differently. Problems are described in our own words; links go to the original sites.</p>
 </section></main>
 </div>
-<script src="assets/js/core.js?v=5"></script>
-<script src="assets/js/site.js?v=5"></script>
-<script src="assets/js/engine.js?v=5"></script>
-<script src="assets/js/viz.js?v=5"></script>
-<script src="assets/data/shared.js?v=5"></script>
-<script src="assets/data/t6.js?v=5"></script>
+<script src="assets/js/core.js?v=7"></script>
+<script src="assets/js/site.js?v=7"></script>
+<script src="assets/js/engine.js?v=7"></script>
+<script src="assets/js/viz.js?v=7"></script>
+<script src="assets/data/shared.js?v=7"></script>
+<script src="assets/data/t6.js?v=7"></script>
 <script>SQ.boot();</script>
 </body>
 </html>

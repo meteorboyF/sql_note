@@ -31,11 +31,11 @@
     { href: 't4-windows.html', label: '4 · Windows' },
     { href: 't5-patterns.html', label: '5 · Patterns' },
     { href: 't6-performance.html', label: '6 · Performance' },
-    { href: '#', label: '7 · Internals', soon: true },
-    { href: '#', label: '8 · Modeling', soon: true },
-    { href: '#', label: 'Dialects', soon: true },
-    { href: '#', label: 'Playbook', soon: true },
-    { href: '#', label: 'Practice', soon: true },
+    { href: 't7-internals.html', label: '7 · Internals' },
+    { href: 't8-modeling.html', label: '8 · Modeling' },
+    { href: 'dialects.html', label: 'Dialects' },
+    { href: 'playbook.html', label: 'Playbook' },
+    { href: 'practice.html', label: 'Practice' },
   ];
   SQ.PAGES = PAGES;
 
@@ -149,7 +149,7 @@
     h += p.shared
       ? `<div class="sec-h">Tables used <span class="muted small">· from the <a href="data.html">shared dataset</a></span></div><details class="schema-ddl"><summary>CREATE TABLE statements</summary><pre class="codeblock">${SQ.hl(SQC.schemaFor(p.schema, p.uses))}</pre></details>`
       : `<div class="sec-h">Schema &amp; sample data</div><pre class="codeblock">${SQ.hl(p.schema.trim())}</pre>`;
-    if (p.extra) h += `<div class="sec-h">Big tables for this tier <span class="muted small">· generated, so plans look like a real database</span></div><details class="schema-ddl"><summary>How they are built</summary><pre class="codeblock">${SQ.hl(p.extra.trim())}</pre></details>`;
+    if (p.extra) h += `<div class="sec-h">${p.extraTitle || 'Big tables for this tier <span class="muted small">· generated, so plans look like a real database</span>'}</div><details class="schema-ddl"><summary>How they are built</summary><pre class="codeblock">${SQ.hl(p.extra.trim())}</pre></details>`;
     h += `<div class="schema-tables" data-role="samples"><span class="loading">Loading the tables from PostgreSQL…</span></div>`;
     h += `<div class="sec-h">How to think about it</div><div class="callout idea"><div class="callout-title">Pattern &amp; trick</div>${p.idea}</div>`;
     h += `<div class="sec-h">Solution</div><pre class="codeblock"><button class="copy" data-role="copy">copy</button>${SQ.hl(SQC.cleanCode(p.sql))}</pre>`;

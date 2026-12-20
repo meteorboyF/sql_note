@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Practice index — SQL Notes</title>
+<meta name="description" content="LeetCode SQL 50 and DataLemur problems mapped to the pattern pages of SQL Notes.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=7">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+
+<span class="badge">Practice</span>
+<h1>Practice index</h1>
+<p class="lead">Known interview problems mapped to the pages that teach their pattern. Learn the pattern here on the shared tables, then solve the original on its own site with its own data.</p>
+<div class="callout dialect"><div class="callout-title">About these links</div><p>Every LeetCode link was checked against LeetCode's public problem API, and every DataLemur link returned its question page, when this page was built. The pattern assignment is our judgement; many problems can be solved more than one way. The problems are described only by their titles; solve them on their own sites.</p></div>
+<h2 id="here"><span class="secnum">1</span>Problems on this site with an original</h2>
+<p>Built from the problem data: each of these lessons links to a LeetCode problem using the same pattern (or a similar idea).</p>
+<div data-pr="here"></div>
+<h2 id="sql50"><span class="secnum">2</span>LeetCode SQL 50</h2>
+<p>The 50-problem study plan, in its order. "Lesson here" links straight to a lesson using the same problem's pattern when one exists.</p>
+<div data-pr="sql50"></div>
+<h2 id="datalemur"><span class="secnum">3</span>DataLemur</h2>
+<div data-pr="dl"></div>
+<h2 id="beyond"><span class="secnum">4</span>Harder sets</h2>
+<p>After SQL 50, LeetCode's "Top SQL 50" / "Advanced SQL 50" plans and the Hard problems drill the same patterns at higher difficulty: gaps and islands (<a href="t5-patterns.html#islands">Tier 5</a>), medians and relational division (<a href="t5-patterns.html#stats">Tier 5</a>), recursive CTEs (<a href="t3-subqueries.html#recursive">Tier 3</a>), and frames (<a href="t4-windows.html#frames">Tier 4</a>). Many of them are premium-only, so they are not listed one by one.</p>
+<p class="foot">SQL Notes · Practice index. Links go to the original sites; problem titles belong to their owners.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=7"></script>
+<script src="assets/js/site.js?v=7"></script>
+<script src="assets/data/shared.js?v=7"></script>
+<script src="assets/data/t0.js?v=7"></script>
+<script src="assets/data/t1.js?v=7"></script>
+<script src="assets/data/t2.js?v=7"></script>
+<script src="assets/data/t3.js?v=7"></script>
+<script src="assets/data/t4.js?v=7"></script>
+<script src="assets/data/t5.js?v=7"></script>
+<script src="assets/data/t6.js?v=7"></script>
+<script src="assets/data/t7.js?v=7"></script>
+<script src="assets/data/t8.js?v=7"></script>
+<script>
+const SQL50 = [[1757, "recyclable-and-low-fat-products", "Recyclable and Low Fat Products", "t0#select"], [584, "find-customer-referee", "Find Customer Referee", "t1#nulls"], [595, "big-countries", "Big Countries", "t0#select"], [1148, "article-views-i", "Article Views I", "t0#select"], [1683, "invalid-tweets", "Invalid Tweets", "t0#strings"], [1378, "replace-employee-id-with-the-unique-identifier", "Replace Employee ID With The Unique Identifier", "t2#types"], [1068, "product-sales-analysis-i", "Product Sales Analysis I", "t2#types"], [1581, "customer-who-visited-but-did-not-make-any-transactions", "Customer Who Visited but Did Not Make Any Transactions", "t2#semi"], [197, "rising-temperature", "Rising Temperature", "t2#self"], [1661, "average-time-of-process-per-machine", "Average Time of Process per Machine", "t2#self"], [577, "employee-bonus", "Employee Bonus", "t2#onwhere"], [1280, "students-and-examinations", "Students and Examinations", "t2#types"], [570, "managers-with-at-least-5-direct-reports", "Managers with at Least 5 Direct Reports", "t2#self"], [1934, "confirmation-rate", "Confirmation Rate", "t1#pivot"], [620, "not-boring-movies", "Not Boring Movies", "t0#select"], [1251, "average-selling-price", "Average Selling Price", "t2#range"], [1075, "project-employees-i", "Project Employees I", "t1#having"], [1633, "percentage-of-users-attended-a-contest", "Percentage of Users Attended a Contest", "t0#division"], [1211, "queries-quality-and-percentage", "Queries Quality and Percentage", "t1#pivot"], [1193, "monthly-transactions-i", "Monthly Transactions I", "t1#pivot"], [1174, "immediate-food-delivery-ii", "Immediate Food Delivery II", "t5#topn"], [550, "game-play-analysis-iv", "Game Play Analysis IV", "t5#funnel"], [2356, "number-of-unique-subjects-taught-by-each-teacher", "Number of Unique Subjects Taught by Each Teacher", "t1#having"], [1141, "user-activity-for-the-past-30-days-i", "User Activity for the Past 30 Days I", "t1#having"], [1070, "product-sales-analysis-iii", "Product Sales Analysis III", "t5#topn"], [596, "classes-with-at-least-5-students", "Classes With at Least 5 Students", "t1#having"], [1729, "find-followers-count", "Find Followers Count", "t1#having"], [619, "biggest-single-number", "Biggest Single Number", "t3#kinds"], [1045, "customers-who-bought-all-products", "Customers Who Bought All Products", "t5#stats"], [1731, "the-number-of-employees-which-report-to-each-employee", "The Number of Employees Which Report to Each Employee", "t2#self"], [1789, "primary-department-for-each-employee", "Primary Department for Each Employee", "t4#ranking"], [610, "triangle-judgement", "Triangle Judgement", "t0#case"], [180, "consecutive-numbers", "Consecutive Numbers", "t4#offset"], [1164, "product-price-at-a-given-date", "Product Price at a Given Date", "t5#topn"], [1204, "last-person-to-fit-in-the-bus", "Last Person to Fit in the Bus", "t4#agg"], [1907, "count-salary-categories", "Count Salary Categories", "t1#setops"], [1978, "employees-whose-manager-left-the-company", "Employees Whose Manager Left the Company", "t3#exists"], [626, "exchange-seats", "Exchange Seats", "t4#offset"], [1341, "movie-rating", "Movie Rating", "t1#setops"], [1321, "restaurant-growth", "Restaurant Growth", "t4#frames"], [602, "friend-requests-ii-who-has-the-most-friends", "Friend Requests II: Who Has the Most Friends", "t1#setops"], [585, "investments-in-2016", "Investments in 2016", "t3#corr"], [185, "department-top-three-salaries", "Department Top Three Salaries", "t4#ranking"], [1667, "fix-names-in-a-table", "Fix Names in a Table", "t0#strings"], [1527, "patients-with-a-condition", "Patients With a Condition", "t0#strings"], [196, "delete-duplicate-emails", "Delete Duplicate Emails", "t5#topn"], [176, "second-highest-salary", "Second Highest Salary", "t3#kinds"], [1484, "group-sold-products-by-the-date", "Group Sold Products By The Date", "t1#having"], [1327, "list-the-products-ordered-in-a-period", "List the Products Ordered in a Period", "t1#having"], [1517, "find-users-with-valid-e-mails", "Find Users With Valid E-Mails", "t0#strings"]];
+const DL = [["sql-page-with-no-likes", "Page With No Likes", "t2#semi"], ["laptop-mobile-viewership", "Laptop vs. Mobile Viewership", "t1#pivot"], ["teams-power-users", "Teams Power Users", "t1#having"], ["duplicate-job-listings", "Duplicate Job Listings", "t1#having"], ["sql-average-post-hiatus-1", "Average Post Hiatus (Part 1)", "t1#having"], ["sql-second-highest-salary", "Second Highest Salary", "t3#kinds"], ["signup-confirmation-rate", "Signup Activation Rate", "t1#pivot"], ["supercloud-customer", "Supercloud Customer", "t5#stats"], ["sql-highest-grossing", "Highest-Grossing Items", "t5#topn"], ["card-launch-success", "Card Launch Success", "t5#topn"], ["sql-third-transaction", "User's Third Transaction", "t4#ranking"], ["rolling-average-tweets", "Tweets' Rolling Averages", "t4#frames"], ["odd-even-measurements", "Odd and Even Measurements", "t4#ranking"]];
+(function () {
+  const esc = SQ.esc;
+  const PAGE = { t0: 't0-foundations.html', t1: 't1-core.html', t2: 't2-joins.html', t3: 't3-subqueries.html', t4: 't4-windows.html', t5: 't5-patterns.html', t6: 't6-performance.html', t7: 't7-internals.html', t8: 't8-modeling.html' };
+  const SEC = {
+    't0#select': 'SELECT, WHERE', 't0#case': 'CASE', 't0#division': 'Division & rounding', 't0#strings': 'String functions',
+    't1#nulls': 'NULL logic', 't1#having': 'GROUP BY / HAVING', 't1#pivot': 'Conditional aggregation', 't1#setops': 'Set operations',
+    't2#types': 'Join types', 't2#semi': 'Semi / anti-joins', 't2#self': 'Self-joins', 't2#onwhere': 'ON vs WHERE', 't2#range': 'Range joins',
+    't3#kinds': 'Scalar subqueries', 't3#exists': 'EXISTS / NOT EXISTS', 't3#corr': 'Correlated subqueries',
+    't4#ranking': 'Ranking', 't4#offset': 'LAG / LEAD', 't4#agg': 'Running totals', 't4#frames': 'Frames',
+    't5#topn': 'Top-N, latest, dedup', 't5#funnel': 'Funnels & retention', 't5#stats': 'Division & medians' };
+  const secLink = k => { const [t, a] = k.split('#'); return `<a href="${PAGE[t]}#${a}">${esc(SEC[k] || k)}</a> <span class="muted small">Tier ${t.slice(1)}</span>`; };
+  const byLc = {};
+  SQ.items.forEach(p => { if (p.links && p.links.lc) (byLc[p.links.lc.n] = byLc[p.links.lc.n] || []).push(p); });
+  const lesson = p => `<a href="${PAGE[p.group.split(':')[0]]}#p-${esc(p.id)}">${esc(p.title)}</a>`;
+  const lcA = (n, slug, title) => `<a href="https://leetcode.com/problems/${esc(slug)}/" target="_blank" rel="noopener">${title ? n + '. ' + esc(title) : 'LC ' + n} ↗</a>`;
+  const tbl = (head, rows) => `<div class="table-scroll"><table class="tbl"><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr>${rows.join('')}</table></div>`;
+  const here = SQ.items.filter(p => p.links && p.links.lc).sort((a, b) => a.group.localeCompare(b.group) || 0);
+  document.querySelector('[data-pr=here]').innerHTML = tbl(['Lesson', 'Tier', 'Original', 'Relation'], here.map(p =>
+    `<tr><td>${lesson(p)}</td><td>${p.group.split(':')[0].slice(1)}</td><td>${lcA(p.links.lc.n, p.links.lc.slug)}</td><td>${esc(p.links.lc.label || 'same pattern')}</td></tr>`));
+  document.querySelector('[data-pr=sql50]').innerHTML = tbl(['#', 'Problem', 'Pattern page', 'Lesson here'], SQL50.map(([n, slug, title, sec], i) =>
+    `<tr><td>${i + 1}</td><td>${lcA(n, slug, title)}</td><td>${secLink(sec)}</td><td>${(byLc[n] || []).map(lesson).join('<br>') || '<span class="muted">—</span>'}</td></tr>`));
+  document.querySelector('[data-pr=dl]').innerHTML = tbl(['Problem', 'Pattern page'], DL.map(([slug, title, sec]) =>
+    `<tr><td><a href="https://datalemur.com/questions/${esc(slug)}" target="_blank" rel="noopener">${esc(title)} ↗</a></td><td>${secLink(sec)}</td></tr>`));
+})();
+SQ.boot();
+</script>
+</body>
+</html>

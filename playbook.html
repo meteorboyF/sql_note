@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Interview playbook — SQL Notes</title>
+<meta name="description" content="A repeatable method for SQL interview questions: clarify, state the grain, build CTE by CTE, test edge cases.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=7">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Method</span>
+<h1>Interview playbook</h1>
+<p class="lead">Interviewers grade the process as much as the query. The same five steps work for a LeetCode-style puzzle and for an open-ended business question.</p>
+
+<h2 id="clarify"><span class="secnum">1</span>Clarify before writing</h2>
+<ul>
+<li>Restate the question in one sentence, with the output columns: "one row per customer with their first order date and total spend".</li>
+<li>Ask about the data: can keys repeat? Can the column be NULL? Are there deleted / test rows? Time zone of timestamps?</li>
+<li>Ask about the rules: ties (all tied rows or one?), customers with no orders (show with 0 or leave out?), date boundaries (inclusive?).</li>
+<li>If the interviewer says "your call", state your assumption out loud and write it as a comment.</li>
+</ul>
+
+<h2 id="grain"><span class="secnum">2</span>State the grain</h2>
+<p>For every table you touch and for the result: "orders is one row per order; order_items one row per line; the answer one row per customer per month". Most wrong answers are grain mistakes: a join to a many-side table inflates sums (<a href="t2-joins.html#fanout">fan-out</a>), a COUNT(*) counts lines instead of orders.</p>
+
+<h2 id="cte"><span class="secnum">3</span>Build it CTE by CTE</h2>
+<pre class="sql">
+WITH order_totals AS (      -- step 1: one row per order
+  SELECT order_id, customer_id, SUM(qty * unit_price) AS total
+  FROM orders JOIN order_items USING (order_id)
+  GROUP BY order_id, customer_id
+),
+ranked AS (                 -- step 2: rank inside each customer
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY total DESC) AS rn
+  FROM order_totals
+)
+SELECT customer_id, order_id, total   -- step 3: the answer
+FROM ranked WHERE rn = 1;
+</pre>
+<ul>
+<li>One idea per CTE, named for what a row <b>is</b>. Run (or mentally check) each step before adding the next.</li>
+<li>Say the pattern's name when you recognise it: top-N per group, gaps and islands, anti-join, funnel, running total. The <a href="practice.html">practice index</a> maps known problems to patterns.</li>
+<li>Prefer clarity first; optimise only if asked, then talk about indexes and the plan (<a href="t6-performance.html">Tier 6</a>).</li>
+</ul>
+
+<h2 id="edge"><span class="secnum">4</span>Test the edge cases</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Edge case</th><th>What breaks</th><th>Fix</th></tr>
+<tr><td><b>NULLs</b></td><td><code>NOT IN</code> with a NULL returns nothing; <code>&lt;&gt;</code> drops NULL rows; AVG ignores NULLs</td><td><code>NOT EXISTS</code>, <code>IS DISTINCT FROM</code>, <code>COALESCE</code> deliberately (<a href="t1-core.html#nulls">Tier 1</a>)</td></tr>
+<tr><td><b>Ties</b></td><td>ROW_NUMBER picks one arbitrarily; LIMIT 1 hides the others</td><td>RANK / DENSE_RANK, or a tie-breaker column (<a href="t4-windows.html#ranking">Tier 4</a>)</td></tr>
+<tr><td><b>Empty groups</b></td><td>inner joins drop customers or days with no rows; "second highest" with one row</td><td>LEFT JOIN from a complete list / generate_series; wrap in a scalar subquery to get NULL</td></tr>
+<tr><td><b>Duplicates</b></td><td>a repeated key doubles sums after a join</td><td>check <code>COUNT(*)</code> vs <code>COUNT(DISTINCT key)</code>; dedup first (<a href="t5-patterns.html#topn">Tier 5</a>)</td></tr>
+<tr><td><b>Integer division</b></td><td>ratios come out as 0</td><td><code>* 1.0</code> or a cast before dividing (<a href="t0-foundations.html#division">Tier 0</a>)</td></tr>
+<tr><td><b>Boundaries</b></td><td><code>BETWEEN</code> on timestamps misses the last day</td><td>half-open ranges: <code>t &gt;= start AND t &lt; next_start</code></td></tr>
+</table></div>
+
+<h2 id="talk"><span class="secnum">5</span>Narrate and wrap up</h2>
+<ul>
+<li>Think aloud: the interviewer can only give hints if they know where you are.</li>
+<li>When done, walk through the query with a tiny example (two customers, one with no orders) and name the edge cases you handled.</li>
+<li>Offer the trade-offs: "a window function here; with an index on (customer_id, ordered_at) a LATERAL top-1 would be faster on big tables".</li>
+</ul>
+<p class="foot">SQL Notes · Playbook. Method notes; the linked tier pages contain the runnable, tested examples.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=7"></script>
+<script src="assets/js/site.js?v=7"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

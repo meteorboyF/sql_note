@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 8 · Data modeling — SQL Notes</title>
+<meta name="description" content="OLTP vs OLAP, row vs columnar storage, normalisation and denormalisation, star and snowflake schemas, fact table kinds, slowly changing dimensions with a working Type 2 load, keys and constraints, JSON columns, and designing a schema live.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=7">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 8 · Data modeling</span>
+<h1>Data modeling</h1>
+<p class="lead">How to shape tables before writing queries: transactional vs analytical designs, normal forms, star schemas, history with slowly changing dimensions, and the keys and constraints that keep data honest. Data-engineering and analytics interviews often end with "design the tables for …".</p>
+
+<!-- ============================================================== 1 -->
+<h2 id="oltp"><span class="secnum">1</span>OLTP vs OLAP, rows vs columns</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th></th><th>OLTP (operational)</th><th>OLAP (analytical)</th></tr>
+<tr><td>Workload</td><td>many small reads/writes by key (place an order)</td><td>few large scans and aggregates (revenue by month)</td></tr>
+<tr><td>Design</td><td>normalised (3NF), constraints enforced</td><td>denormalised star schemas, wide tables</td></tr>
+<tr><td>Storage</td><td><b>row</b> store: a whole row together, cheap to fetch or update one row</td><td><b>columnar</b>: each column stored together, compressed; a query reads only the columns it uses</td></tr>
+<tr><td>Examples</td><td>PostgreSQL, MySQL, SQL Server, Oracle</td><td>Snowflake, BigQuery, Redshift, ClickHouse, DuckDB, Parquet files</td></tr>
+</table></div>
+<p>Columnar engines make <code>SELECT *</code> expensive and updates of single rows awkward, but scanning a billion rows of two columns cheap. Data moves from OLTP to OLAP by ETL/ELT jobs or change data capture.</p>
+
+<!-- ============================================================== 2 -->
+<h2 id="normal"><span class="secnum">2</span>Normalisation and deliberate denormalisation</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Form</th><th>Rule</th><th>Violation example</th></tr>
+<tr><td>1NF</td><td>atomic values, no repeating groups</td><td><code>phones = '555-1, 555-2'</code>; columns item1, item2, item3</td></tr>
+<tr><td>2NF</td><td>1NF, and no non-key column depends on <b>part</b> of a composite key</td><td>order_items(order_id, product_id, qty, <b>product_name</b>): name depends on product_id only</td></tr>
+<tr><td>3NF</td><td>2NF, and no non-key column depends on another non-key column</td><td>orders(…, customer_id, <b>customer_city</b>)</td></tr>
+<tr><td>BCNF</td><td>every determinant is a candidate key</td><td>rare cases with overlapping candidate keys</td></tr>
+</table></div>
+<p>Normalising removes update, insert and delete anomalies. Denormalise <b>on purpose</b> for reads (reporting tables, cached counters, a frozen price on an order line) and keep one source of truth to rebuild from.</p>
+<div data-id="t8-normalize"></div>
+
+<!-- ============================================================== 3 -->
+<h2 id="star"><span class="secnum">3</span>Star and snowflake schemas, fact tables</h2>
+<ul>
+<li><b>Fact</b>: measurements at a declared grain (one row per order line), foreign keys to dimensions, additive measures.</li>
+<li><b>Dimension</b>: descriptive attributes to filter and group by (date, product, customer, store). Wide and denormalised in a star; split into sub-tables in a snowflake.</li>
+<li><b>Kinds of facts</b>: transaction, periodic snapshot, accumulating snapshot, factless. <b>Measures</b>: additive (revenue), semi-additive (balances: not across time), non-additive (ratios: store the parts).</li>
+<li>A <b>date dimension</b> (one row per day with quarter, week, holiday flags) beats computing calendar logic in every query.</li>
+</ul>
+<h3 class="group-h" id="g-star">Problems · star schemas</h3>
+<div data-group="t8:star"></div>
+
+<!-- ============================================================== 4 -->
+<h2 id="scd"><span class="secnum">4</span>Slowly changing dimensions</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Type</th><th>On change</th><th>History</th></tr>
+<tr><td>0</td><td>keep the original value</td><td>none (value never changes)</td></tr>
+<tr><td>1</td><td>overwrite</td><td>none</td></tr>
+<tr><td>2</td><td>expire the current row, insert a new version (surrogate key, valid_from, valid_to, is_current)</td><td>full</td></tr>
+<tr><td>3</td><td>move the old value to a "previous" column</td><td>one step</td></tr>
+<tr><td>4 / 6</td><td>separate history table / hybrid of 1+2+3</td><td>full</td></tr>
+</table></div>
+<h3 class="group-h" id="g-scd">Problems · SCD</h3>
+<div data-group="t8:scd"></div>
+
+<!-- ============================================================== 5 -->
+<h2 id="keys"><span class="secnum">5</span>Keys and constraints</h2>
+<ul>
+<li><b>Natural key</b>: meaningful (email, SKU, ISBN); can change, can be messy. <b>Surrogate key</b>: identity column or UUID; stable, narrow. Usual answer: surrogate PK + UNIQUE on the natural key. In a warehouse, Type 2 dimensions <b>need</b> surrogate keys (one natural key, many versions).</li>
+<li><code>GENERATED ALWAYS AS IDENTITY</code> (standard) over <code>serial</code>. UUIDv7 if ids are created outside the database and should still sort by time.</li>
+<li>Warehouses usually <b>declare but do not enforce</b> PK/FK/UNIQUE: test for duplicates and orphans in the pipeline.</li>
+</ul>
+<h3 class="group-h" id="g-keys">Problems · keys and constraints</h3>
+<div data-group="t8:keys"></div>
+
+<!-- ============================================================== 6 -->
+<h2 id="json"><span class="secnum">6</span>Semi-structured columns</h2>
+<p>Use <code>jsonb</code> (not <code>json</code>) in PostgreSQL: parsed, indexable with GIN, supports containment <code>@&gt;</code>. Keep the stable, frequently queried fields as real columns; let JSON hold the variable rest.</p>
+<h3 class="group-h" id="g-json">Problems · JSON</h3>
+<div data-group="t8:json"></div>
+
+<!-- ============================================================== 7 -->
+<h2 id="design"><span class="secnum">7</span>Designing a schema live in an interview</h2>
+<ol>
+<li><b>Clarify</b> the use cases and the questions the data must answer; read vs write heavy; scale.</li>
+<li><b>Entities and relationships</b>: nouns become tables; 1:N becomes a foreign key; M:N becomes a bridge table.</li>
+<li><b>Grain</b> of every table, said out loud.</li>
+<li><b>Keys and constraints</b> that encode the business rules (NOT NULL, UNIQUE, CHECK, partial unique indexes).</li>
+<li><b>History</b>: which attributes change and whether old values matter (SCD, frozen prices, event logs).</li>
+<li><b>Write two of the key queries</b> against your design, and name the indexes they need.</li>
+</ol>
+<h3 class="group-h" id="g-design">Problems · design</h3>
+<div data-group="t8:design"></div>
+
+<p class="foot">SQL Notes · Tier 8. Every query on this page is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against its expected output before each commit. Problems are described in our own words.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=7"></script>
+<script src="assets/js/site.js?v=7"></script>
+<script src="assets/js/engine.js?v=7"></script>
+<script src="assets/js/viz.js?v=7"></script>
+<script src="assets/data/shared.js?v=7"></script>
+<script src="assets/data/t8.js?v=7"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

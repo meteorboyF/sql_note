@@ -174,7 +174,7 @@ Lamp | NULL | unpriced`,
 
 SQ.add({
   id: 't0-swap-status', group: 't0:case', title: 'Swap two values with one UPDATE', level: 'easy',
-  links: { lc: { n: 627, slug: 'swap-salary', label: 'same pattern' } },
+  links: { lc: { n: 627, slug: 'swap-sex-of-employees', label: 'same pattern' } },
   prompt: `<p>The warehouse mixed up two labels: every order marked <code>'shipped'</code> was really <code>'delivered'</code> and vice versa. Swap them with a <b>single UPDATE</b>, leaving other statuses alone. Then show orders 110–116.</p>`,
   idea: `<p>A CASE can be the new value in <code>SET</code>. All the right-hand sides of an UPDATE are computed from the row <b>as it was before</b> the statement, so there is no "first change shipped→delivered, then change them all back" problem.</p>
     <p><code>ELSE status</code> keeps cancelled and returned orders as they are. Without it they would get NULL (and the NOT NULL constraint refuses that: run the first wrong query).</p>`,

@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 7 · Internals &amp; concurrency — SQL Notes</title>
+<meta name="description" content="Transactions, ACID and WAL, isolation levels and anomalies (lost update, write skew), MVCC and VACUUM, locking, SKIP LOCKED, deadlocks, UPSERT, views, SQL injection, triggers — with real two-session timelines recorded on PostgreSQL.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=7">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 7 · Internals &amp; concurrency</span>
+<h1>Internals &amp; concurrency</h1>
+<p class="lead">What happens when many sessions read and write at once: transactions, isolation levels and their anomalies, MVCC, locks, deadlocks and safe upserts. Backend and data-engineering interviews ask these as "what can go wrong if two requests do X at the same time?".</p>
+<div class="callout dialect"><div class="callout-title">How the concurrency examples are made (honestly)</div><p>Your browser's PostgreSQL (PGlite) has <b>one connection</b>, so it cannot run two sessions at once. Single-session queries on this page run live in your browser as usual. The <b>Sessions</b> tab shows timelines with two sessions: they were <b>recorded on a real PostgreSQL server</b> with two concurrent <code>psql</code> sessions (by <code>tools/txn.js</code>), and <code>tools/verify.js</code> replays every timeline on a real server before each commit and fails if any result changes. Your browser replays the recording; it does not run it.</p></div>
+
+<!-- ============================================================== 1 -->
+<h2 id="acid"><span class="secnum">1</span>Transactions, ACID and the WAL</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th></th><th>Guarantee</th><th>How PostgreSQL provides it</th></tr>
+<tr><td><b>A</b>tomicity</td><td>all statements of a transaction happen, or none</td><td>an aborted transaction's row versions are never visible (marked aborted in the commit log)</td></tr>
+<tr><td><b>C</b>onsistency</td><td>constraints hold after every transaction</td><td>PK, FK, UNIQUE, CHECK, NOT NULL, exclusion constraints (some deferrable to COMMIT)</td></tr>
+<tr><td><b>I</b>solation</td><td>concurrent transactions do not see each other's partial work</td><td>MVCC snapshots + row locks, at the chosen isolation level</td></tr>
+<tr><td><b>D</b>urability</td><td>committed data survives a crash</td><td>the <b>WAL</b> (write-ahead log) is flushed to disk at COMMIT; data pages are written later and recovered by replaying the WAL</td></tr>
+</table></div>
+<ul>
+<li>Outside <code>BEGIN … COMMIT</code> each statement is its own transaction (autocommit). <code>SAVEPOINT</code> / <code>ROLLBACK TO</code> undo part of a transaction.</li>
+<li>In PostgreSQL an error aborts the whole transaction: every later statement fails until ROLLBACK (and COMMIT turns into ROLLBACK).</li>
+<li>The WAL also feeds replication (streaming replicas, logical decoding / CDC) and point-in-time recovery.</li>
+</ul>
+<div data-id="t7-transfer"></div>
+
+<!-- ============================================================== 2 -->
+<h2 id="iso"><span class="secnum">2</span>Isolation levels and anomalies</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Anomaly</th><th>What happens</th><th>Prevented in PostgreSQL by</th></tr>
+<tr><td>Dirty read</td><td>reading another transaction's uncommitted change</td><td>every level</td></tr>
+<tr><td>Non-repeatable read</td><td>the same row read twice gives different values</td><td>REPEATABLE READ</td></tr>
+<tr><td>Phantom</td><td>the same range query returns new rows</td><td>REPEATABLE READ (stricter than the standard)</td></tr>
+<tr><td>Lost update</td><td>two read-modify-writes; one overwrites the other</td><td>relative UPDATEs, FOR UPDATE, REPEATABLE READ (error), optimistic versions</td></tr>
+<tr><td>Write skew</td><td>two transactions read overlapping data and write different rows, breaking a rule</td><td>SERIALIZABLE, or explicit locks</td></tr>
+</table></div>
+<p>Set the level per transaction: <code>BEGIN ISOLATION LEVEL SERIALIZABLE;</code>. Higher levels trade throughput and retries for correctness; most applications run READ COMMITTED and use locks or atomic statements where it matters.</p>
+<h3 class="group-h" id="g-iso">Problems · isolation</h3>
+<div data-group="t7:iso"></div>
+
+<!-- ============================================================== 3 -->
+<h2 id="mvcc"><span class="secnum">3</span>MVCC and VACUUM</h2>
+<ul>
+<li>Every row version stores <code>xmin</code> (creating transaction) and <code>xmax</code> (deleting/updating transaction). A snapshot sees versions committed before it started and not deleted by a transaction it can see.</li>
+<li>UPDATE = new version + old version marked dead. DELETE = version marked dead. Readers never block writers and writers never block readers; only writers of the <b>same row</b> wait for each other.</li>
+<li><b>VACUUM</b> removes dead versions no snapshot can see, updates the visibility map (enabling index-only scans) and freezes old transaction ids (preventing wraparound). Autovacuum runs it in the background; long-running transactions stop it from cleaning up.</li>
+</ul>
+<h3 class="group-h" id="g-mvcc">Problems · MVCC</h3>
+<div data-group="t7:mvcc"></div>
+
+<!-- ============================================================== 4 -->
+<h2 id="locks"><span class="secnum">4</span>Locking: pessimistic, optimistic, deadlocks</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Tool</th><th>Effect</th></tr>
+<tr><td><code>SELECT … FOR UPDATE</code></td><td>lock rows for update until the transaction ends; others trying to lock or update them wait</td></tr>
+<tr><td><code>FOR UPDATE NOWAIT</code> / <code>SKIP LOCKED</code></td><td>error instead of waiting / skip locked rows (job queues)</td></tr>
+<tr><td><code>FOR SHARE</code>, <code>FOR NO KEY UPDATE</code>, <code>FOR KEY SHARE</code></td><td>weaker row locks (FK checks take KEY SHARE)</td></tr>
+<tr><td>version column</td><td>optimistic: <code>UPDATE … WHERE id = ? AND version = ?</code>; 0 rows = someone else won, reload and retry</td></tr>
+<tr><td><code>LOCK TABLE</code>, advisory locks</td><td>table-level locks; application-defined locks (<code>pg_advisory_xact_lock</code>)</td></tr>
+</table></div>
+<p>Pessimistic locking suits short, contended operations; optimistic locking suits long user edits with rare conflicts. Deadlocks are resolved by aborting a victim; prevent them by locking in a consistent order.</p>
+<h3 class="group-h" id="g-lock">Problems · locking</h3>
+<div data-group="t7:lock"></div>
+
+<!-- ============================================================== 5 -->
+<h2 id="upsert"><span class="secnum">5</span>UPSERT: ON CONFLICT and MERGE</h2>
+<pre class="sql">
+INSERT INTO t (k, v) VALUES (…) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v;   -- or DO NOTHING
+MERGE INTO t USING src s ON t.k = s.k
+  WHEN MATCHED THEN UPDATE SET v = s.v
+  WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v);
+</pre>
+<h3 class="group-h" id="g-upsert">Problems · upsert</h3>
+<div data-group="t7:upsert"></div>
+
+<!-- ============================================================== 6 -->
+<h2 id="views"><span class="secnum">6</span>Views, materialized views, temp tables, CTEs</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th></th><th>Stored?</th><th>Lives for</th><th>Use for</th></tr>
+<tr><td>Subquery / CTE</td><td>no (a CTE may be materialized for the query)</td><td>one statement</td><td>structuring one query</td></tr>
+<tr><td>Temp table</td><td>yes, private to the session</td><td>the session (or transaction)</td><td>multi-step jobs; can be indexed and ANALYZEd</td></tr>
+<tr><td>View</td><td>no, only the query</td><td>until dropped</td><td>reusable logic, access control (expose some columns)</td></tr>
+<tr><td>Materialized view</td><td>yes</td><td>until dropped; refreshed on demand</td><td>expensive aggregates read often, where some staleness is fine</td></tr>
+</table></div>
+<h3 class="group-h" id="g-views">Problems · views</h3>
+<div data-group="t7:views"></div>
+
+<!-- ============================================================== 7 -->
+<h2 id="security"><span class="secnum">7</span>Injection, triggers, procedures and pooling</h2>
+<ul>
+<li><b>Parameterised queries</b> everywhere user input meets SQL. Identifiers come from allowlists. Give the application role only the privileges it needs.</li>
+<li><b>Triggers</b> run per row or per statement on data changes: audit logs, derived columns, invariants. <b>Functions / procedures</b> (PL/pgSQL; <code>CALL</code> procedures can COMMIT inside) move logic next to the data; the cost is testing, versioning and visibility.</li>
+<li><b>Connection pooling</b>: each PostgreSQL connection is a process with its own memory, so thousands of idle connections hurt. A pooler (PgBouncer, or the driver's pool) multiplexes many clients over a few connections. In transaction-pooling mode, session state (SET, temp tables, prepared statements, advisory locks) does not survive between transactions.</li>
+</ul>
+<h3 class="group-h" id="g-security">Problems · security and server-side code</h3>
+<div data-group="t7:security"></div>
+
+<h2 id="cheat"><span class="secnum">✓</span>Tier 7 cheat sheet</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Situation</th><th>Answer</th></tr>
+<tr><td>Decrement a balance / stock safely</td><td><code>UPDATE … SET x = x - n WHERE id = ? AND x &gt;= n</code> (check rows affected)</td></tr>
+<tr><td>Check, then act on several rows</td><td><code>SELECT … FOR UPDATE</code> first, or SERIALIZABLE + retry</td></tr>
+<tr><td>Insert or update</td><td><code>INSERT … ON CONFLICT DO UPDATE</code></td></tr>
+<tr><td>Worker queue</td><td><code>FOR UPDATE SKIP LOCKED</code></td></tr>
+<tr><td>Long edit in a UI</td><td>optimistic version column</td></tr>
+<tr><td>Deadlocks</td><td>lock in a consistent order; short transactions; retry on error</td></tr>
+<tr><td>Serialization failure (40001)</td><td>retry the whole transaction</td></tr>
+<tr><td>Table bloat</td><td>autovacuum tuning; avoid long-open transactions</td></tr>
+</table></div>
+
+<p class="foot">SQL Notes · Tier 7. Single-session queries are run by <code>tools/verify.js</code> on PostgreSQL (PGlite) and checked against their expected output. Multi-session timelines are recorded on, and re-checked against, a real PostgreSQL server; your browser replays them. Problems are described in our own words; links go to the original sites.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=7"></script>
+<script src="assets/js/site.js?v=7"></script>
+<script src="assets/js/engine.js?v=7"></script>
+<script src="assets/js/viz.js?v=7"></script>
+<script src="assets/data/shared.js?v=7"></script>
+<script src="assets/data/t7.js?v=7"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

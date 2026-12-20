@@ -7,7 +7,7 @@
 <meta name="description" content="SQL interview prep from execution order to internals and data modeling. Every query runs on real PostgreSQL in your browser, with a clause-by-clause visualiser.">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
-<link rel="stylesheet" href="assets/css/style.css?v=6">
+<link rel="stylesheet" href="assets/css/style.css?v=7">
 </head>
 <body>
 <header class="top"></header>
@@ -30,8 +30,14 @@
   <a class="tier" href="t4-windows.html"><div class="tn">TIER 4</div><h3>Window functions</h3><p>Ranking ties, LAG/LEAD, FIRST/LAST_VALUE and the default frame, ROWS vs RANGE vs GROUPS, running totals, QUALIFY.</p><div class="prog" data-progress="t4"></div></a>
   <a class="tier" href="t5-patterns.html"><div class="tn">TIER 5</div><h3>Interview patterns</h3><p>Top-N per group, dedup, gaps &amp; islands, sessionization, retention &amp; funnels, medians, relational division, growth, balances.</p><div class="prog" data-progress="t5"></div></a>
   <a class="tier" href="t6-performance.html"><div class="tn">TIER 6</div><h3>Performance</h3><p>EXPLAIN ANALYZE, scan and join algorithms, index types, composite indexes, SARGability, partitioning, N+1, keyset pagination.</p><div class="prog" data-progress="t6"></div></a>
-  <div class="tier soon"><div class="tn">TIER 7 · next phase</div><h3>Internals &amp; concurrency</h3><p>ACID and WAL, isolation levels and anomalies, MVCC and VACUUM, locking, deadlocks, UPSERT/MERGE, views, SQL injection.</p></div>
-  <div class="tier soon"><div class="tn">TIER 8</div><h3>Data modeling</h3><p>OLTP vs OLAP, normal forms, star vs snowflake, fact tables, SCD types 1/2/3, keys and constraints, JSON columns, live schema design.</p></div>
+  <a class="tier" href="t7-internals.html"><div class="tn">TIER 7</div><h3>Internals &amp; concurrency</h3><p>ACID and WAL, isolation levels and anomalies, MVCC and VACUUM, locking, SKIP LOCKED, deadlocks, UPSERT/MERGE, views, SQL injection, triggers — with two-session timelines recorded on real PostgreSQL.</p><div class="prog" data-progress="t7"></div></a>
+  <a class="tier" href="t8-modeling.html"><div class="tn">TIER 8</div><h3>Data modeling</h3><p>OLTP vs OLAP, normal forms, star vs snowflake, fact tables, SCD types 1/2/3 with a working Type 2 load, keys and constraints, JSON columns, live schema design.</p><div class="prog" data-progress="t8"></div></a>
+</div>
+<h2 id="more"><span class="secnum">+</span>Reference and practice</h2>
+<div class="tiers">
+  <a class="tier" href="playbook.html"><div class="tn">METHOD</div><h3>Interview playbook</h3><p>Clarify → state the grain → build CTE by CTE → test NULLs, ties, empty groups and duplicates.</p></a>
+  <a class="tier" href="practice.html"><div class="tn">PRACTICE</div><h3>Practice index</h3><p>LeetCode SQL 50 and DataLemur problems mapped to the pattern pages, with checked links.</p></a>
+  <a class="tier" href="dialects.html"><div class="tn">REFERENCE</div><h3>Dialect cheat sheet</h3><p>PostgreSQL, MySQL, SQL Server, SQLite, BigQuery and Snowflake side by side, plus a "Try on SQLite" button in every Edit &amp; run tab.</p></a>
 </div>
 
 <h2 id="how"><span class="secnum">?</span>How every problem card works</h2>
@@ -49,7 +55,7 @@
 <div>
 <div class="callout"><div class="callout-title">The Pipeline</div>
 <p>SQL runs <code>FROM → JOIN → WHERE → GROUP BY → HAVING → SELECT → DISTINCT → ORDER BY → LIMIT</code>. Each stage is executed as its own query on PostgreSQL: removed rows are struck out in red, rows dropped because a condition was <b>NULL</b> are greyed, computed columns are highlighted and groups are drawn as colour bands. Every stage has a plain-English note.</p></div>
-<div class="callout sim"><div class="callout-title">Honesty note</div><p>Results, stages, join matches and NULL truth values are <b>real</b> engine output. Later tiers add diagrams that are illustrative (B-tree drawings) or scripted (two-session transaction timelines, since the in-browser engine has a single connection) — those are always labelled as such.</p></div>
+<div class="callout sim"><div class="callout-title">Honesty note</div><p>Results, stages, join matches and NULL truth values are <b>real</b> engine output. Later tiers add diagrams that are illustrative (B-tree drawings) or recorded (two-session transaction timelines: the in-browser engine has a single connection, so they are recorded on a real PostgreSQL server, re-checked there before every commit, and replayed in your browser) — those are always labelled as such.</p></div>
 </div>
 </div>
 
@@ -60,18 +66,20 @@
 <p class="foot">SQL Notes · sister site of <a href="https://meteorboyf.github.io/SPL-in-C-Fundamentals/">C / C++ Notes</a>. Problems are described in our own words; links go to the original sites.</p>
 </section></main>
 </div>
-<script src="assets/js/core.js?v=5"></script>
-<script src="assets/js/site.js?v=5"></script>
-<script src="assets/js/engine.js?v=5"></script>
-<script src="assets/js/viz.js?v=5"></script>
-<script src="assets/data/shared.js?v=5"></script>
-<script src="assets/data/t0.js?v=5"></script>
-<script src="assets/data/t1.js?v=5"></script>
-<script src="assets/data/t2.js?v=5"></script>
-<script src="assets/data/t3.js?v=5"></script>
-<script src="assets/data/t4.js?v=5"></script>
-<script src="assets/data/t5.js?v=5"></script>
-<script src="assets/data/t6.js?v=5"></script>
+<script src="assets/js/core.js?v=7"></script>
+<script src="assets/js/site.js?v=7"></script>
+<script src="assets/js/engine.js?v=7"></script>
+<script src="assets/js/viz.js?v=7"></script>
+<script src="assets/data/shared.js?v=7"></script>
+<script src="assets/data/t0.js?v=7"></script>
+<script src="assets/data/t1.js?v=7"></script>
+<script src="assets/data/t2.js?v=7"></script>
+<script src="assets/data/t3.js?v=7"></script>
+<script src="assets/data/t4.js?v=7"></script>
+<script src="assets/data/t5.js?v=7"></script>
+<script src="assets/data/t6.js?v=7"></script>
+<script src="assets/data/t7.js?v=7"></script>
+<script src="assets/data/t8.js?v=7"></script>
 <script>SQ.boot();</script>
 </body>
 </html>

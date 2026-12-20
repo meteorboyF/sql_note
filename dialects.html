@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dialect cheat sheet — SQL Notes</title>
+<meta name="description" content="The same SQL task in PostgreSQL, MySQL, SQL Server, SQLite, BigQuery and Snowflake.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=7">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Reference</span>
+<h1>Dialect cheat sheet</h1>
+<p class="lead">This site runs PostgreSQL. Interviews may use another database: say which dialect you are writing and know the usual differences. Versions matter; this table describes recent versions (PostgreSQL 16+, MySQL 8, SQL Server 2022, SQLite 3.4x).</p>
+<div class="callout dialect"><div class="callout-title">How sure is this table?</div><p>Written from the vendors' documentation, not executed: only PostgreSQL is tested on this site. To see SQLite differences for real, open any problem, go to <b>Edit &amp; run</b> and press <b>Try on SQLite</b>: it runs the same data and query in SQLite (sql.js) in your browser. Those SQLite results are shown as they come and are not checked.</p></div>
+<h2 id="table"><span class="secnum">1</span>Side by side</h2>
+<div class="table-scroll"><table class="tbl dialects"><tr><th>Task</th><th>PostgreSQL</th><th>MySQL</th><th>SQL Server</th><th>SQLite</th><th>BigQuery</th><th>Snowflake</th></tr>
+<tr><td><b>Limit rows</b></td><td>LIMIT 10 OFFSET 20</td><td>LIMIT 20, 10</td><td>TOP 10 / OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY</td><td>LIMIT 10 OFFSET 20</td><td>LIMIT 10 OFFSET 20</td><td>LIMIT 10 OFFSET 20</td></tr>
+<tr><td><b>Cast</b></td><td><code>x::int, CAST(x AS int)</code></td><td><code>CAST(x AS SIGNED)</code></td><td><code>CAST(x AS int), TRY_CAST</code></td><td><code>CAST(x AS INTEGER)</code></td><td><code>CAST(x AS INT64), SAFE_CAST</code></td><td><code>x::int, TRY_CAST</code></td></tr>
+<tr><td><b>String concat</b></td><td><code>a || b, concat(a, b)</code></td><td><code>CONCAT(a, b) (|| is OR by default)</code></td><td><code>a + b, CONCAT(a, b)</code></td><td><code>a || b</code></td><td><code>CONCAT(a, b), a || b</code></td><td><code>a || b, CONCAT</code></td></tr>
+<tr><td><b>Current time</b></td><td><code>now(), current_date</code></td><td><code>NOW(), CURDATE()</code></td><td><code>GETDATE(), SYSDATETIME()</code></td><td><code>datetime(&#x27;now&#x27;), date(&#x27;now&#x27;)</code></td><td><code>CURRENT_TIMESTAMP(), CURRENT_DATE()</code></td><td>CURRENT_TIMESTAMP, CURRENT_DATE</td></tr>
+<tr><td><b>Truncate date</b></td><td><code>date_trunc(&#x27;month&#x27;, t)</code></td><td><code>DATE_FORMAT(t, &#x27;%Y-%m-01&#x27;)</code></td><td><code>DATETRUNC(month, t) (2022+)</code></td><td><code>strftime(&#x27;%Y-%m-01&#x27;, t)</code></td><td><code>DATE_TRUNC(t, MONTH)</code></td><td><code>DATE_TRUNC(&#x27;month&#x27;, t)</code></td></tr>
+<tr><td><b>Date difference</b></td><td><code>d2 - d1 (days), age()</code></td><td><code>DATEDIFF(d2, d1)</code></td><td><code>DATEDIFF(day, d1, d2)</code></td><td><code>julianday(d2) - julianday(d1)</code></td><td><code>DATE_DIFF(d2, d1, DAY)</code></td><td><code>DATEDIFF(&#x27;day&#x27;, d1, d2)</code></td></tr>
+<tr><td><b>Add interval</b></td><td><code>t + INTERVAL &#x27;7 days&#x27;</code></td><td><code>DATE_ADD(t, INTERVAL 7 DAY)</code></td><td><code>DATEADD(day, 7, t)</code></td><td><code>date(t, &#x27;+7 days&#x27;)</code></td><td><code>DATE_ADD(t, INTERVAL 7 DAY)</code></td><td><code>DATEADD(&#x27;day&#x27;, 7, t)</code></td></tr>
+<tr><td><b>Case-insensitive match</b></td><td><code>ILIKE, lower(x) = …</code></td><td><code>LIKE (case-insensitive by default collation)</code></td><td><code>LIKE (depends on collation, usually CI)</code></td><td>LIKE is CI for ASCII</td><td><code>LOWER(x) LIKE …</code></td><td>ILIKE</td></tr>
+<tr><td><b>Regex</b></td><td><code>x ~ &#x27;pat&#x27;, regexp_replace</code></td><td><code>REGEXP &#x27;pat&#x27;, REGEXP_LIKE</code></td><td><code>none built in (LIKE patterns; 2025: REGEXP_LIKE)</code></td><td>needs an extension</td><td><code>REGEXP_CONTAINS(x, r&#x27;pat&#x27;)</code></td><td>RLIKE, REGEXP_LIKE</td></tr>
+<tr><td><b>Aggregate strings</b></td><td><code>string_agg(x, &#x27;, &#x27; ORDER BY x)</code></td><td><code>GROUP_CONCAT(x ORDER BY x SEPARATOR &#x27;, &#x27;)</code></td><td><code>STRING_AGG(x, &#x27;, &#x27;) WITHIN GROUP (ORDER BY x)</code></td><td><code>group_concat(x, &#x27;, &#x27;)</code></td><td><code>STRING_AGG(x, &#x27;, &#x27; ORDER BY x)</code></td><td><code>LISTAGG(x, &#x27;, &#x27;) WITHIN GROUP (ORDER BY x)</code></td></tr>
+<tr><td><b>Conditional aggregate</b></td><td><code>COUNT(*) FILTER (WHERE …)</code></td><td><code>SUM(cond) / SUM(CASE …)</code></td><td><code>SUM(CASE WHEN … THEN 1 END)</code></td><td><code>FILTER (3.30+), SUM(cond)</code></td><td><code>COUNTIF(cond)</code></td><td><code>COUNT_IF(cond)</code></td></tr>
+<tr><td><b>Integer division</b></td><td><code>7 / 2 = 3</code></td><td><code>7 / 2 = 3.5000 (DIV for integer)</code></td><td><code>7 / 2 = 3</code></td><td><code>7 / 2 = 3</code></td><td><code>7 / 2 = 3.5 (always float)</code></td><td><code>7 / 2 = 3.5</code></td></tr>
+<tr><td><b>Filter on a window</b></td><td>subquery / CTE</td><td>subquery / CTE</td><td>subquery / CTE</td><td>subquery / CTE</td><td>QUALIFY</td><td>QUALIFY</td></tr>
+<tr><td><b>First row per group</b></td><td><code>DISTINCT ON (k) … ORDER BY k, t DESC</code></td><td><code>ROW_NUMBER() in a CTE</code></td><td><code>ROW_NUMBER() / TOP 1 WITH TIES</code></td><td><code>ROW_NUMBER(); bare column with MAX()</code></td><td><code>QUALIFY ROW_NUMBER() … = 1</code></td><td><code>QUALIFY ROW_NUMBER() … = 1</code></td></tr>
+<tr><td><b>Upsert</b></td><td><code>INSERT … ON CONFLICT DO UPDATE, MERGE (15+)</code></td><td>INSERT … ON DUPLICATE KEY UPDATE</td><td>MERGE</td><td>INSERT … ON CONFLICT DO UPDATE</td><td>MERGE</td><td>MERGE</td></tr>
+<tr><td><b>Auto id</b></td><td>GENERATED ALWAYS AS IDENTITY</td><td>AUTO_INCREMENT</td><td><code>IDENTITY(1,1)</code></td><td>INTEGER PRIMARY KEY</td><td><code>GENERATE_UUID() (no sequences)</code></td><td>AUTOINCREMENT / IDENTITY</td></tr>
+<tr><td><b>Full outer join</b></td><td>yes</td><td><code>no: UNION of LEFT and RIGHT</code></td><td>yes</td><td><code>yes (3.39+)</code></td><td>yes</td><td>yes</td></tr>
+<tr><td><b>Recursive CTE</b></td><td>WITH RECURSIVE</td><td><code>WITH RECURSIVE (8.0+)</code></td><td><code>WITH (no RECURSIVE keyword)</code></td><td>WITH RECURSIVE</td><td>WITH RECURSIVE</td><td>WITH RECURSIVE</td></tr>
+<tr><td><b>JSON field</b></td><td><code>j -&gt;&gt; &#x27;k&#x27;</code></td><td><code>j -&gt;&gt; &#x27;$.k&#x27;</code></td><td><code>JSON_VALUE(j, &#x27;$.k&#x27;)</code></td><td><code>j -&gt;&gt; &#x27;$.k&#x27; (3.38+)</code></td><td><code>JSON_VALUE(j, &#x27;$.k&#x27;)</code></td><td><code>j:k::string</code></td></tr>
+<tr><td><b>NULLs sort</b></td><td>last in ASC; NULLS FIRST/LAST</td><td>first in ASC; no NULLS FIRST</td><td>first in ASC; no NULLS FIRST</td><td><code>first in ASC; NULLS FIRST/LAST (3.30+)</code></td><td>first in ASC; NULLS FIRST/LAST</td><td>last in ASC; NULLS FIRST/LAST</td></tr></table></div>
+<h2 id="traps"><span class="secnum">2</span>Traps that change results silently</h2>
+<ul>
+<li><b>Integer division</b>: <code>COUNT(x) / COUNT(*)</code> is 0 in PostgreSQL, SQL Server and SQLite. Multiply by <code>1.0</code> or cast first.</li>
+<li><b>MySQL GROUP BY</b> with <code>ONLY_FULL_GROUP_BY</code> off returns an arbitrary value for non-grouped columns instead of an error.</li>
+<li><b>Empty string vs NULL</b>: Oracle treats <code>''</code> as NULL; the others do not.</li>
+<li><b>Case sensitivity</b>: MySQL and SQL Server compare text case-insensitively under default collations; PostgreSQL and SQLite (for <code>=</code>) do not.</li>
+<li><b>Identifier quoting</b>: <code>"col"</code> (standard, PostgreSQL, SQLite, Snowflake), <code>`col`</code> (MySQL, BigQuery), <code>[col]</code> (SQL Server). PostgreSQL folds unquoted names to lower case, Snowflake to upper case.</li>
+<li><b>Types</b>: SQLite is dynamically typed (any column can hold any value, <code>numeric(10,2)</code> is a hint); BigQuery's <code>/</code> always returns FLOAT64.</li>
+<li><b>Transactions</b>: MySQL's default isolation is REPEATABLE READ; the others default to READ COMMITTED (Snowflake: READ COMMITTED only). See <a href="t7-internals.html#iso">Tier 7</a>.</li>
+</ul>
+<p class="foot">SQL Notes · Dialects. This page is reference text and is not executed by the test suite.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=7"></script>
+<script src="assets/js/site.js?v=7"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

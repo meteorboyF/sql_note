@@ -63,7 +63,7 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 2rem 0; }
 .toc .cnt { color: var(--faint); font-size: .75rem; }
 main { min-width: 0; padding: 1.6rem 0 5rem; }
 main > section { max-width: 940px; }
-.foot { color: var(--faint); font-size: .8rem; margin-top: 4rem; border-top: 1px solid var(--border); padding-top: 1rem; }
+.foot { color: var(--muted); font-size: .8rem; margin-top: 4rem; border-top: 1px solid var(--border); padding-top: 1rem; }
 
 /* ---------- callouts, tables ---------- */
 .callout { border: 1px solid var(--border); border-left: 4px solid var(--accent); background: var(--surface); border-radius: var(--radius); padding: .8rem 1rem; margin: 1rem 0; box-shadow: var(--shadow); }
@@ -299,3 +299,20 @@ details.schema-ddl pre { margin-top: .4rem; }
 .bt-e.checked { background: rgba(79, 70, 229, .13); }
 .bt-e.hit { background: #bbf7d0; font-weight: 600; }
 .bt-arrow { color: #94a3b8; font-size: .8rem; }
+/* Sessions (transaction timeline) view */
+.tx-scroll { overflow-x: auto; }
+.tx { border-collapse: collapse; width: 100%; font-size: .82rem; min-width: 480px; table-layout: fixed; }
+.tx th:first-child { width: 2.2rem; }
+.tx th { text-align: left; padding: .3rem .45rem; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.tx td { vertical-align: top; padding: .3rem .45rem; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.tx td.tx-n { color: var(--faint); font-family: 'JetBrains Mono', monospace; }
+.tx tr.cur td { background: #fffbeb; }
+.tx tr.todo td { opacity: .4; }
+.tx tr.todo .tx-sql { opacity: 1; }
+.tx-sql { margin: 0; padding: .25rem .4rem; background: var(--surface-2); border-radius: 6px; font-size: .78rem; white-space: pre-wrap; word-break: break-word; }
+.tx-tag { margin-top: .2rem; color: var(--muted); font-family: 'JetBrains Mono', monospace; font-size: .75rem; }
+.tx-err { margin-top: .2rem; color: #b91c1c; font-weight: 600; font-family: 'JetBrains Mono', monospace; font-size: .78rem; }
+.tx-wait { margin-top: .2rem; color: #b45309; font-weight: 600; }
+.tx-rel { margin-top: .25rem; color: #4338ca; font-size: .78rem; font-weight: 600; }
+.tx-out { margin: .2rem 0 0; font-size: .75rem; }
+.tx .rt-wrap { margin-top: .2rem; }

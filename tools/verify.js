@@ -47,6 +47,13 @@ function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n')
   let fail = 0, pass = 0, stagesRun = 0, queriesRun = 0;
   const errs = [];
 
+  // Transaction timelines need several real sessions: a throwaway PostgreSQL server (tools/sessions.js).
+  let srv = null, txnSkipped = 0, txnRun = 0;
+  if (items.some(p => p.txns && (!filter || p.id.includes(filter)))) {
+    srv = await require('./sessions.js').start();
+    if (srv) process.on('exit', () => { if (srv) srv.stop(); });
+    if (!srv) console.warn('WARNING: no PostgreSQL server binaries found: transaction timelines are NOT re-checked (set PG_BIN).');
+  }
   for (const p of items) {
     if (filter && !p.id.includes(filter)) continue;
     const problems = [];
@@ -114,6 +121,20 @@ function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n')
       if (rv && !rv.parts) bad('recursion view: could not split anchor / recursive part');
     }
     if (p.rows) await tryRun('per-row view failed', () => run(SQC.rowSql(p.rows)));
+    // Transaction timelines: replay on real PostgreSQL with concurrent sessions, compare with the recording.
+    for (const [ti, t] of (p.txns || []).entries()) {
+      for (const [i, st] of t.steps.entries()) if (!st.note) bad(`timeline ${ti + 1} step ${i + 1} has no note`);
+      if (!t.recorded || t.recorded === '?txn') { bad(`timeline ${ti + 1} (${t.label}) not recorded: run node tools/txn.js`); continue; }
+      if (!srv) { txnSkipped++; continue; }
+      txnRun++;
+      const got = await tryRun(`timeline ${ti + 1} (${t.label}) failed`, () => require('./sessions.js').runTimeline(srv, t.setup || setup, t.steps));
+      if (!got) continue;
+      got.forEach((g, i) => {
+        const r = t.recorded.steps[i] || {};
+        if ((g.out || '') !== (r.out || '') || !!g.blocked !== !!r.blocked || g.released !== r.released)
+          bad(`timeline ${ti + 1} (${t.label}) step ${i + 1} [T${t.steps[i].s}] differs from the recording:\n    recorded: ${JSON.stringify(r)}\n    now:      ${JSON.stringify(g)}`);
+      });
+    }
     // Plan view: every variant runs EXPLAIN ANALYZE, and the node types it claims are really there.
     for (const [vi, v] of (p.plans || []).entries()) {
       if (!v.note) bad(`plan ${vi + 1} (${v.label}) has no note`);
@@ -195,6 +216,9 @@ function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n')
   }
 
   if (errs.length) console.log(errs.join('\n\n') + '\n');
-  console.log(`${fail ? 'FAILED' : 'OK'} — ${pass} problems passed, ${fail} failure(s); ${stagesRun} stages, ${queriesRun} queries in ${((Date.now() - t0) / 1000).toFixed(1)}s (PGlite ${(await db.query('show server_version')).rows[0].server_version})`);
+  const srvVer = srv ? srv.version.split(' ')[0] : '';
+  if (srv) { srv.stop(); srv = null; }
+  const txnMsg = txnRun || txnSkipped ? `, ${txnRun} timelines on PostgreSQL ${srvVer}${txnSkipped ? ` (${txnSkipped} NOT re-checked)` : ''}` : '';
+  console.log(`${fail ? 'FAILED' : 'OK'} — ${pass} problems passed, ${fail} failure(s); ${stagesRun} stages, ${queriesRun} queries${txnMsg} in ${((Date.now() - t0) / 1000).toFixed(1)}s (PGlite ${(await db.query('show server_version')).rows[0].server_version})`);
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(2); });

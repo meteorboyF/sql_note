@@ -31,6 +31,7 @@
     const V = { card, panes: [], cur: null, quiz: false, timer: null };
 
     const panes = p.pipeline === false ? [] : [pipelinePane(V)];
+    if (p.txns) panes.push(txnPane(V));
     if (p.plans) panes.push(planPane(V));
     if (p.index) panes.push(indexPane(V));
     if (p.window) panes.push(windowPane(V));
@@ -274,6 +275,68 @@
       s += `<circle cx="${x1}" cy="${y1}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/><circle cx="${x2}" cy="${y2}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/>`;
     }
     svg.innerHTML = s;
+  }
+
+  // ---------------------------------------------------------------- Sessions (transactions)
+  // Concurrent sessions cannot run in PGlite (one connection), so this replays a timeline that
+  // tools/txn.js recorded on a real PostgreSQL server and tools/verify.js re-checks on every commit.
+  const TX_TAG = /^(BEGIN|COMMIT|ROLLBACK|START TRANSACTION|SET|SAVEPOINT|RELEASE|LOCK TABLE|PREPARE TRANSACTION|(UPDATE|DELETE|MERGE|SELECT|COPY) \d+|INSERT \d+ \d+)$/;
+  function outHTML(out) {
+    if (!out) return '<div class="tx-tag">(no output)</div>';
+    const lines = out.split('\n');
+    let h = '';
+    const tags = [], rest = [];
+    lines.forEach(l => (TX_TAG.test(l) ? tags : rest).push(l));
+    const errs = rest.filter(l => /^(ERROR|FATAL|WARNING|NOTICE|DETAIL|HINT):/.test(l));
+    const data = rest.filter(l => !errs.includes(l));
+    if (data.length >= 2) { const t = SQC.parseExpected(data.join('\n')); h += t ? SQ.table(t) : `<pre class="tx-out">${esc(data.join('\n'))}</pre>`; }
+    else if (data.length) h += `<div class="tx-tag">${esc(data[0])}</div>`;
+    h += errs.map(e => `<div class="${/^(ERROR|FATAL)/.test(e) ? 'tx-err' : 'tx-tag'}">${esc(e)}</div>`).join('');
+    h += tags.map(x => `<div class="tx-tag">${esc(x)}</div>`).join('');
+    return h;
+  }
+  function txnPane(V) {
+    const ts = V.card.p.txns;
+    const pn = { label: 'Sessions', unit: 'step', summaryLast: true, idx: 0, ti: 0 };
+    pn.count = () => ts[pn.ti].steps.length + 1;
+    const build = async () => {
+      const t = ts[pn.ti];
+      const ss = [...new Set(t.steps.map(x => x.s))].sort();
+      pn.el.innerHTML = (ts.length > 1 ? `<div class="stages">${ts.map((x, i) => `<span class="stage-chip ${i === pn.ti ? 'cur' : ''}" data-ti="${i}">${esc(x.label)}</span>`).join('')}</div>` : '') +
+        (t.note ? `<p class="small">${t.note}</p>` : '') +
+        `<div class="viz-now" data-r="note" style="margin:.4rem 0 .7rem"></div>
+        <div class="tx-scroll"><table class="tx"><thead><tr><th>#</th>${ss.map(s => `<th>Session T${s}</th>`).join('')}</tr></thead><tbody data-r="rows"></tbody></table></div>
+        <p class="small muted"><b>Recorded, not live:</b> your browser's PostgreSQL (PGlite) has a single connection, so it cannot run two sessions at once. These results were recorded with ${ss.length === 1 ? 'a real <code>psql</code> session' : ss.length + ' real concurrent <code>psql</code> sessions'} on PostgreSQL ${esc(t.recorded.pg)} by <code>tools/txn.js</code>, and <code>tools/verify.js</code> replays the timeline on a real server before every commit and fails if the behaviour changes.</p>`;
+      pn.ss = ss;
+      pn.el.querySelectorAll('[data-ti]').forEach(c => c.addEventListener('click', () => { pn.ti = +c.dataset.ti; pn.idx = 0; build().then(() => V.go(0)); }));
+    };
+    pn.activate = () => onceReady(pn, build);
+    pn.show = i => {
+      const t = ts[pn.ti], R = t.recorded.steps, n = t.steps.length, all = i >= n;
+      const upto = all ? n - 1 : i;
+      let h = '';
+      t.steps.forEach((st, k) => {
+        const cells = pn.ss.map(s => {
+          let c = '';
+          if (st.s === s) {
+            c = `<pre class="tx-sql">${SQ.hl(st.sql.trim())}</pre>`;
+            if (k <= upto) c += R[k].blocked ? (R[k].released !== undefined && R[k].released <= upto ? '<div class="tx-wait">⏳ waited for a lock…</div>' : '<div class="tx-wait">⏳ blocked: waiting for a lock held by another session</div>') : outHTML(R[k].out);
+          }
+          // a statement released by this step shows its (late) result here
+          R.forEach((r, j) => { if (r.blocked && r.released === k && t.steps[j].s === s && k <= upto) c += `<div class="tx-rel">↳ step ${j + 1} finishes now:</div>${outHTML(r.out)}`; });
+          return `<td>${c}</td>`;
+        }).join('');
+        h += `<tr class="${k === i ? 'cur' : k > upto ? 'todo' : ''}"><td class="tx-n">${k + 1}</td>${cells}</tr>`;
+      });
+      pn.el.querySelector('[data-r=rows]').innerHTML = h;
+      const note = pn.el.querySelector('[data-r=note]');
+      if (all) { note.innerHTML = `<b>End of the timeline.</b> ${t.summary || ''}`; return; }
+      const st = t.steps[i], r = R[i];
+      const rel = R.map((x, j) => x.blocked && x.released === i ? j : -1).filter(j => j >= 0);
+      note.innerHTML = `<b>Step ${i + 1} · T${st.s}.</b> ${st.note || ''}` + (r.blocked ? ' <b>It blocks</b>: another session holds a lock it needs, so T' + st.s + ' waits.' : '') +
+        (rel.length ? ` This releases step ${rel.map(j => j + 1).join(', ')}, which was waiting.` : '');
+    };
+    return pn;
   }
 
   // ---------------------------------------------------------------- Plan
@@ -541,6 +604,34 @@
     return pn;
   }
 
+  // ---------------------------------------------------------------- SQLite (sql.js), loaded on demand
+  // A dialect comparison only: results are shown as SQLite returns them and are not checked anywhere.
+  const SQLITE = { url: 'https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/' };
+  function loadSqlite() {
+    if (!SQLITE.p) SQLITE.p = new Promise((ok, bad) => {
+      const s = document.createElement('script');
+      s.src = SQLITE.url + 'sql-wasm.js'; s.crossOrigin = 'anonymous';
+      s.onload = () => window.initSqlJs({ locateFile: f => SQLITE.url + f }).then(ok, bad);
+      s.onerror = () => { SQLITE.p = null; bad(new Error('Could not load sql.js from the CDN (offline?)')); };
+      document.head.appendChild(s);
+    });
+    return SQLITE.p;
+  }
+  function runSqlite(setup, sql) {
+    return loadSqlite().then(S => {
+      const db = new S.Database(); SQLITE.db = true;
+      try {
+        const version = db.exec('SELECT sqlite_version()')[0].values[0][0];
+        db.exec(setup);
+        const rs = db.exec(sql);
+        const last = rs[rs.length - 1];
+        const fmt = v => v === null ? null : v instanceof Uint8Array ? '(blob)' : String(v);
+        const res = last ? { cols: last.columns, rows: last.values.map(r => r.map(fmt)) } : { cols: [], rows: [], affected: db.getRowsModified() };
+        return { version, res };
+      } finally { db.close(); }
+    });
+  }
+
   // ---------------------------------------------------------------- Edit & run
   function editPane(V) {
     const pn = { label: '✎ Edit & run', idx: 0 };
@@ -551,7 +642,7 @@
       pn.el.innerHTML = `<p class="small muted" style="margin-top:0">Change the data or the query, then run it. The result is checked against the expected output (row order is ignored unless the problem needs ORDER BY). “Visualise” rebuilds every tab from your version.</p>
         <div class="grid2"><div><div class="st-name">Data (CREATE + INSERT)</div><textarea class="ed" data-e="setup" spellcheck="false" style="min-height:200px"></textarea></div>
         <div><div class="st-name">Query</div><textarea class="ed" data-e="sql" spellcheck="false" style="min-height:200px"></textarea></div></div>
-        <div class="ed-row"><button class="btn primary" data-e="run">▶ Run my query</button><button class="btn" data-e="viz">Visualise my version</button><button class="btn sm" data-e="reset">↺ Restore original</button></div>
+        <div class="ed-row"><button class="btn primary" data-e="run">▶ Run my query</button><button class="btn" data-e="viz">Visualise my version</button><button class="btn sm" data-e="reset">↺ Restore original</button><button class="btn sm" data-e="sqlite" title="Run the same data and query on SQLite (sql.js) to see dialect differences">Try on SQLite</button></div>
         <div data-e="out"></div>`;
       const ta = k => pn.el.querySelector(`[data-e=${k}]`);
       ta('setup').value = card.setup; ta('sql').value = card.sql;
@@ -567,6 +658,12 @@
             const ordered = card.p.ordered !== undefined ? card.p.ordered : SQC.endsWithOrderBy(card.p.sql);
             out.innerHTML = (changedData ? '<p class="small muted">You changed the data, so the stored expected output may no longer apply — here is the comparison anyway.</p>' : '') + SQ.diffHTML(r, SQC.parseExpected(card.p.expected), ordered);
           }).catch(err => { out.innerHTML = SQ.errHTML(err); });
+        }
+        if (b.dataset.e === 'sqlite') {
+          out.innerHTML = `<div class="loading">${SQLITE.db ? 'Running on SQLite…' : 'Loading SQLite (sql.js WASM, about 1 MB)…'}</div>`;
+          runSqlite(ta('setup').value, ta('sql').value).then(r => {
+            out.innerHTML = `<div class="callout dialect"><div class="callout-title">SQLite ${esc(r.version)} — dialect comparison, not checked</div><p class="small">Same data and query, run by SQLite in your browser. Nothing here is verified by the site's tests: errors and different results are the point (SQLite has no <code>::</code> casts, no <code>DATE_TRUNC</code>, no <code>FILTER</code> before 3.30, stores <code>numeric(10,2)</code> as plain numbers, and compares text case-sensitively).</p></div>` + SQ.table(r.res);
+          }).catch(err => { out.innerHTML = `<div class="callout dialect"><div class="callout-title">SQLite refused it</div><p class="small">This is a dialect difference (or a load failure), not a bug in the lesson. The PostgreSQL version above is the checked one.</p></div>` + SQ.errHTML(err); });
         }
         if (b.dataset.e === 'viz') { card.setup = ta('setup').value; card.sql = ta('sql').value.trim(); V.refresh(); }
         if (b.dataset.e === 'reset') {

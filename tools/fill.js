@@ -36,7 +36,7 @@ const lit = (s, multi) => (multi ? s : s.replace(/\n/g, '\\n')).replace(/\\(?!n)
     let end = text.indexOf('SQ.add(', start); if (end < 0) end = text.length;
     let span = text.slice(start, end);
     for (const [tok, sql, o, multi] of jobs) {
-      await db.exec(SQC.setupSQL('p_fill', p.schema + '\n' + p.data));
+      await SQC.execSetup(db, 'p_fill', p.schema + '\n' + p.data);
       if (o.before) await db.exec(o.before);
       if (o.after) await db.exec(p.sql);
       let out;

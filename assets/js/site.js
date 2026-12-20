@@ -30,7 +30,7 @@
     { href: 't3-subqueries.html', label: '3 · Subqueries & CTEs' },
     { href: 't4-windows.html', label: '4 · Windows' },
     { href: 't5-patterns.html', label: '5 · Patterns' },
-    { href: '#', label: '6 · Performance', soon: true },
+    { href: 't6-performance.html', label: '6 · Performance' },
     { href: '#', label: '7 · Internals', soon: true },
     { href: '#', label: '8 · Modeling', soon: true },
     { href: '#', label: 'Dialects', soon: true },
@@ -149,6 +149,7 @@
     h += p.shared
       ? `<div class="sec-h">Tables used <span class="muted small">· from the <a href="data.html">shared dataset</a></span></div><details class="schema-ddl"><summary>CREATE TABLE statements</summary><pre class="codeblock">${SQ.hl(SQC.schemaFor(p.schema, p.uses))}</pre></details>`
       : `<div class="sec-h">Schema &amp; sample data</div><pre class="codeblock">${SQ.hl(p.schema.trim())}</pre>`;
+    if (p.extra) h += `<div class="sec-h">Big tables for this tier <span class="muted small">· generated, so plans look like a real database</span></div><details class="schema-ddl"><summary>How they are built</summary><pre class="codeblock">${SQ.hl(p.extra.trim())}</pre></details>`;
     h += `<div class="schema-tables" data-role="samples"><span class="loading">Loading the tables from PostgreSQL…</span></div>`;
     h += `<div class="sec-h">How to think about it</div><div class="callout idea"><div class="callout-title">Pattern &amp; trick</div>${p.idea}</div>`;
     h += `<div class="sec-h">Solution</div><pre class="codeblock"><button class="copy" data-role="copy">copy</button>${SQ.hl(SQC.cleanCode(p.sql))}</pre>`;
@@ -159,7 +160,7 @@
         h += `<div class="tryit"><div class="q">${d.label}</div><pre class="codeblock">${SQ.hl(d.sql.trim())}</pre>${d.note ? `<p class="small">${d.note}</p>` : ''}<button class="btn sm" data-role="demo" data-i="${i}">▶ Run</button><div data-role="demo-out-${i}"></div></div>`;
       });
     }
-    h += `<div class="sec-h">Run it clause by clause</div><div data-role="viz"></div>`;
+    h += `<div class="sec-h">${p.pipeline === false ? 'See how PostgreSQL runs it' : 'Run it clause by clause'}</div><div data-role="viz"></div>`;
     if (exp) h += `<div class="sec-h">Expected output</div>${SQ.table(exp)}<div class="rt-cap">${exp.rows.length} row(s)${(p.ordered !== undefined ? p.ordered : SQC.endsWithOrderBy(p.sql)) ? ' · order matters' : ' · any row order is accepted'}</div>`;
     if ((p.mistakes && p.mistakes.length) || (p.wrong && p.wrong.length)) {
       h += `<div class="sec-h">Common mistakes</div><ul class="mistakes">${(p.mistakes || []).map(m => `<li>${m}</li>`).join('')}</ul>`;
@@ -195,8 +196,9 @@
     const host = card.el.querySelector('[data-role=samples]');
     const tables = card.p.shared && card.p.uses.length ? card.p.uses : SQC.tablesIn(card.setup);
     if (!tables.length) { host.innerHTML = '<span class="muted small">(no tables)</span>'; return; }
-    Promise.all(tables.map(t => card.run(`SELECT * FROM ${t}`).then(r => [t, r]).catch(e => [t, e]))).then(list => {
-      host.innerHTML = list.map(([t, r]) => `<div class="st"><div class="st-name">${esc(t)}</div>${r instanceof Error ? SQ.errHTML(r) : SQ.table(r)}</div>`).join('');
+    const big = card.p.extra ? SQC.tablesIn(card.p.extra) : [];
+    Promise.all(tables.concat(big).map(t => card.run(big.includes(t) ? `SELECT *, COUNT(*) OVER () AS "(rows in table)" FROM ${t} ORDER BY 1 LIMIT 5` : `SELECT * FROM ${t}`).then(r => [t, r]).catch(e => [t, e]))).then(list => {
+      host.innerHTML = list.map(([t, r]) => `<div class="st"><div class="st-name">${esc(t)}${big.includes(t) ? ' <span class="muted small">(first 5 rows)</span>' : ''}</div>${r instanceof Error ? SQ.errHTML(r) : SQ.table(r)}</div>`).join('');
     });
   }
   SQ.fillSamples = fillSamples;

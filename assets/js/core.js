@@ -222,6 +222,7 @@
     if (typeof v === 'number') return Number.isInteger(v) ? String(v) : String(+v.toPrecision(15));
     if (typeof v === 'bigint') return v.toString();
     if (v instanceof Date) return isNaN(v) ? 'Invalid Date' : v.toISOString().replace('T', ' ').replace(/\.000Z$/, '').replace(/ 00:00:00$/, '');
+    if (Array.isArray(v) && v.some(x => x && typeof x === 'object' && !Array.isArray(x) && !(x instanceof Date))) return JSON.stringify(v); // JSON, e.g. EXPLAIN (FORMAT JSON)
     if (Array.isArray(v)) return '{' + v.map(x => { const f = fmtVal(x); return f === null ? 'NULL' : (/[,{}\s"]/.test(f) ? JSON.stringify(f) : f); }).join(',') + '}';
     if (typeof v === 'object') return JSON.stringify(v);
     return String(v);
@@ -303,6 +304,12 @@
   function setupSQL(schemaName, setup) {
     return `DROP SCHEMA IF EXISTS ${schemaName} CASCADE; CREATE SCHEMA ${schemaName}; SET search_path TO ${schemaName}, public;\n${setup || ''}`;
   }
+  // VACUUM cannot run inside the implicit transaction of a multi-statement call, so the setup is cut
+  // into chunks: each VACUUM statement runs on its own.
+  function setupChunks(schemaName, setup) {
+    return setupSQL(schemaName, setup).split(/^(VACUUM\b[^;]*;)[ \t]*$/im).map(x => x.trim()).filter(Boolean);
+  }
+  async function execSetup(db, schemaName, setup) { for (const c of setupChunks(schemaName, setup)) await db.exec(c); }
   function tablesIn(setup) {
     const out = []; const re = /create\s+(?:temp(?:orary)?\s+)?table\s+(?:if\s+not\s+exists\s+)?("?[\w.]+"?)/gi; let m;
     while ((m = re.exec(blankComments(setup || '')))) if (!out.includes(m[1])) out.push(m[1]);
@@ -314,7 +321,7 @@
   // problem's queries mention (shown in the card instead of all six).
   function useShared(p, shared) {
     if (p.schema || !shared) return p;
-    p.schema = shared.schema; p.data = shared.data; p.shared = true;
+    p.schema = shared.schema; p.data = shared.data + (p.extra ? '\n' + p.extra : ''); p.shared = true;
     const text = blankComments([p.sql, ...(p.tryit || []).map(t => t.sql || ''), ...(p.wrong || []).map(w => w.sql)].join('\n')).toLowerCase();
     p.uses = p.uses || shared.tables.filter(t => new RegExp('\\b' + t + '\\b').test(text));
     return p;
@@ -704,7 +711,102 @@
 
   function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 
+  // ------------------------------------------------------------------ Plan view
+  // EXPLAIN ANALYZE on the real engine. Timing is left out (it changes every run); row counts and
+  // cost estimates are what PostgreSQL really reports. Each variant runs inside a transaction that
+  // is rolled back, so a variant's `before` (CREATE INDEX, SET work_mem …) affects only itself.
+  const PLAN_OPTS = 'ANALYZE, COSTS, TIMING OFF, SUMMARY OFF, BUFFERS OFF';
+  const planSql = (sql, json) => `EXPLAIN (${PLAN_OPTS}${json ? ', FORMAT JSON' : ''}) ${sql.trim().replace(/;\s*$/, '')}`;
+  const NODE_NOTES = {
+    'Seq Scan': 'reads <b>every row</b> of the table, page by page, and tests the filter on each. Cheapest when most rows qualify or the table is small; a red flag when it removes almost everything.',
+    'Index Scan': 'walks the B-tree to the first matching key, then follows each index entry to its table row. Good for a <b>few</b> rows; each match costs a random page read.',
+    'Index Only Scan': 'answers from the index alone, never touching the table, because every column the query needs is <b>in the index</b> (and the visibility map says the pages are all-visible).',
+    'Bitmap Index Scan': 'collects the locations of all matching rows from the index into a bitmap (in memory), without reading the table yet.',
+    'Bitmap Heap Scan': 'reads the table pages flagged by the bitmap <b>in physical order</b>, each page once. The middle ground between an Index Scan (few rows) and a Seq Scan (many rows).',
+    'Nested Loop': 'for <b>each row</b> of the outer (first) child, runs the inner child. Great when the outer side is small and the inner side has an index; terrible when both are big.',
+    'Hash Join': 'builds a hash table from the inner (second) child, then streams the outer child and probes it. The default for big equality joins; needs memory for the hash table.',
+    'Merge Join': 'walks two inputs that are <b>sorted on the join key</b> side by side, like merging two sorted lists. Good when both sides are already sorted (indexes) or must be sorted anyway.',
+    'Hash': 'loads its input into an in-memory hash table for the Hash Join above it.',
+    'Sort': 'sorts its input. In memory (quicksort, or top-N heapsort under a LIMIT) when it fits in <code>work_mem</code>; otherwise it <b>spills to disk</b> (external merge).',
+    'Incremental Sort': 'its input is already sorted on the leading keys, so it only sorts each group of equal leading keys.',
+    'Aggregate': 'computes aggregates. Plain = one result row; Sorted = input arrives grouped (sorted); Hashed = groups kept in a hash table (HashAggregate).',
+    'Limit': 'stops pulling rows from its child once it has enough. Everything below can stop early, unless something must see all rows first (a Sort).',
+    'Materialize': 'keeps its child\'s rows in memory so they can be re-read cheaply (often the inner side of a Nested Loop).',
+    'Memoize': 'caches inner-side results per parameter value for a Nested Loop, so repeated lookups for the same key are free.',
+    'Append': 'concatenates the results of its children: one per partition (or per UNION ALL branch). Pruned partitions do not appear at all.',
+    'Unique': 'removes adjacent duplicates from sorted input (DISTINCT, UNION).',
+    'WindowAgg': 'computes window functions over its (sorted) input.',
+    'CTE Scan': 'reads the stored rows of a materialized CTE.',
+    'Subquery Scan': 'reads the output of a subquery in FROM.',
+    'Result': 'computes a value without reading a table (or applies a one-time filter).',
+    'Gather': 'collects rows from parallel workers.',
+  };
+  function planNodes(root) { // execution order = post-order: children before parents
+    const out = []; let id = 0;
+    (function walk(n, depth, parent) {
+      const me = { id: id++, n, depth, parent, kids: [] };
+      if (parent) parent.kids.push(me);
+      for (const k of n.Plans || []) walk(k, depth + 1, me);
+      me.order = out.length; out.push(me);
+      return me;
+    })(root, 0, null);
+    return out;
+  }
+  function nodeTitle(n) {
+    let t = n['Node Type'];
+    if (n['Node Type'] === 'Aggregate' && n.Strategy && n.Strategy !== 'Plain') t = (n.Strategy === 'Hashed' ? 'HashAggregate' : 'GroupAggregate');
+    if (n['Join Type'] && n['Join Type'] !== 'Inner') t += ` (${n['Join Type']})`;
+    if (n['Relation Name']) t += ` on ${n['Relation Name']}${n.Alias && n.Alias !== n['Relation Name'] ? ' ' + n.Alias : ''}`;
+    if (n['Index Name'] && !n['Relation Name']) t += ` on ${n['Index Name']}`;
+    else if (n['Index Name']) t += ` using ${n['Index Name']}`;
+    if (n['CTE Name']) t += ` on ${n['CTE Name']}`;
+    return t;
+  }
+  const DETAIL_KEYS = ['Index Cond', 'Recheck Cond', 'Filter', 'Join Filter', 'Hash Cond', 'Merge Cond', 'Sort Key', 'Group Key', 'Rows Removed by Filter', 'Rows Removed by Join Filter', 'Rows Removed by Index Recheck', 'Heap Fetches', 'Sort Method', 'Sort Space Used', 'Sort Space Type', 'Hash Batches', 'Original Hash Batches', 'Peak Memory Usage', 'Disk Usage', 'HashAgg Batches', 'Subplans Removed', 'Cache Hits', 'Cache Misses', 'Subplan Name'];
+  function nodeDetails(n) {
+    const d = [];
+    for (const k of DETAIL_KEYS) if (n[k] !== undefined && (n[k] !== 0 || k === 'Heap Fetches') && !(k === 'Disk Usage' && !n[k]) && !(Array.isArray(n[k]) && !n[k].length)) d.push([k, Array.isArray(n[k]) ? n[k].join(', ') : String(n[k])]);
+    return d;
+  }
+  function misestimate(n) { // how far off the row estimate was (per loop), as a factor ≥ 1
+    const e = n['Plan Rows'], a = n['Actual Rows'];
+    if (e === undefined || a === undefined) return 1;
+    return Math.max(e, a) / Math.max(1, Math.min(e, a));
+  }
+  async function planView(run, v) {
+    const r = await run(planSql(v.sql, true), { before: v.before, tx: true });
+    let j = r.rows[0][0]; if (typeof j === 'string') j = JSON.parse(j);
+    const t = await run(planSql(v.sql, false), { before: v.before, tx: true });
+    const root = j[0].Plan;
+    return { root, nodes: planNodes(root), text: t.rows.map(x => x[0]).join('\n') };
+  }
+  const planTypes = pv => pv.nodes.map(x => x.n['Node Type']);
+
+  // ------------------------------------------------------------------ Index view
+  // The index's entries in key order (the real rows of the table, sorted the way the B-tree keeps
+  // them), cut into small illustrative pages. `seek` is the part of the predicate the tree can
+  // jump to (a range of the key order); `where` is the whole predicate.
+  async function indexView(cfg, run, li = 0) {
+    const lk = cfg.lookups[li];
+    const keys = cfg.cols.join(', ');
+    const res = await run(`SELECT ${keys}, (${lk.where}) AS _m, ${lk.seek ? `(${lk.seek})` : 'false'} AS _s FROM ${cfg.table} ORDER BY ${keys}, ctid`);
+    const n = cfg.cols.length;
+    const entries = res.rows.map((r, i) => ({ i, key: r.slice(0, n), m: r[n] === 'true', s: r[n + 1] === 'true' }));
+    const per = cfg.perLeaf || 4;
+    const leaves = [];
+    for (let i = 0; i < entries.length; i += per) leaves.push(entries.slice(i, i + per));
+    const fan = cfg.fanout || 3;
+    const inner = [];
+    for (let i = 0; i < leaves.length; i += fan) inner.push({ leaves: leaves.slice(i, i + fan).map((_, k) => i + k) });
+    const sIdx = entries.filter(e => e.s).map(e => e.i);
+    const contiguous = sIdx.length > 0 && sIdx[sIdx.length - 1] - sIdx[0] === sIdx.length - 1;
+    const firstLeaf = sIdx.length ? Math.floor(sIdx[0] / per) : -1;
+    return { lk, cols: cfg.cols, entries, leaves, inner, per, seek: !!lk.seek, contiguous, firstLeaf, firstInner: firstLeaf < 0 ? -1 : Math.floor(firstLeaf / fan),
+      matched: entries.filter(e => e.m).length, scanned: lk.seek ? sIdx.length : entries.length };
+  }
+
   return { tokenize, blankComments, sigTokens, analyze, fmtVal, toResult, PARSERS, parseExpected, compare, endsWithOrderBy,
-    splitNotes, cleanCode, lineOf, setupSQL, tablesIn, useShared, schemaFor, pipeline, liveRows, joinPlan, joinView, nullSql, esc, short, key,
-    parseCTEs, splitUnion, recursiveSql, recursionView, rowSql, overParts, fnParts, windowKind, windowSql, windowView, normWin };
+    splitNotes, cleanCode, lineOf, setupSQL, setupChunks, execSetup, tablesIn, useShared, schemaFor, pipeline, liveRows, joinPlan, joinView, nullSql, esc, short, key,
+    parseCTEs, splitUnion, recursiveSql, recursionView, rowSql, overParts, fnParts, windowKind, windowSql, windowView, normWin,
+    planSql, planView, planNodes, nodeTitle, nodeDetails, misestimate, planTypes, NODE_NOTES, indexView };
 });

@@ -30,7 +30,9 @@
     const panesEl = $('.viz-panes'), tabsEl = $('.viz-tabs');
     const V = { card, panes: [], cur: null, quiz: false, timer: null };
 
-    const panes = [pipelinePane(V)];
+    const panes = p.pipeline === false ? [] : [pipelinePane(V)];
+    if (p.plans) panes.push(planPane(V));
+    if (p.index) panes.push(indexPane(V));
     if (p.window) panes.push(windowPane(V));
     if (p.join !== false && SQC.joinPlan(card.sql)) panes.push(joinPane(V));
     if (p.recursive) panes.push(recursionPane(V));
@@ -272,6 +274,118 @@
       s += `<circle cx="${x1}" cy="${y1}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/><circle cx="${x2}" cy="${y2}" r="2.5" fill="${on ? '#4f46e5' : '#9aa3b8'}" opacity="${dim ? 0.25 : 1}"/>`;
     }
     svg.innerHTML = s;
+  }
+
+  // ---------------------------------------------------------------- Plan
+  // EXPLAIN ANALYZE tree, one step per node in execution order (leaves first), then a summary.
+  const fmtN = x => x === undefined ? '?' : (Math.round(x * 100) / 100).toLocaleString('en-US');
+  function planPane(V) {
+    const vs = V.card.p.plans;
+    const pn = { label: 'Plan', unit: 'node', summaryLast: true, idx: 0, vi: 0 };
+    pn.count = () => pn.pv ? pn.pv.nodes.length + 1 : 0;
+    const chips = () => vs.length > 1 ? `<div class="stages">${vs.map((v, i) => `<span class="stage-chip ${i === pn.vi ? 'cur' : ''}" data-vi="${i}">${esc(v.label)}</span>`).join('')}</div>` : '';
+    const build = async () => {
+      const v = vs[pn.vi];
+      pn.pv = await SQC.planView(V.card.run, { sql: v.sql || V.card.sql, before: v.before });
+      pn.el.innerHTML = chips() +
+        (v.before ? `<div class="small muted" style="margin:.3rem 0">First, inside a transaction that is rolled back afterwards:</div><pre class="codeblock">${SQ.hl(v.before.trim())}</pre>` : '') +
+        `<div class="small muted" style="margin:.3rem 0">Query being explained:</div><pre class="codeblock">${SQ.hl((v.sql || V.card.sql).trim())}</pre>` +
+        (v.note ? `<p class="small">${v.note}</p>` : '') +
+        `<div class="viz-now" data-r="note" style="margin:.4rem 0 .7rem"></div><div class="plan-tree" data-r="tree"></div>
+        <details class="small"><summary>EXPLAIN (ANALYZE) as text</summary><pre class="codeblock">${esc(pn.pv.text)}</pre></details>
+        <p class="small muted">Real output of <code>EXPLAIN (ANALYZE, COSTS, TIMING OFF)</code> on PostgreSQL ${esc(SQ.engine.version || '')} (PGlite). Times are left out because they change on every run; rows and costs are what the planner really estimated and the executor really produced. PGlite runs in one process, so there are no parallel workers.</p>`;
+      pn.el.querySelectorAll('[data-vi]').forEach(c => c.addEventListener('click', () => { pn.vi = +c.dataset.vi; pn.idx = 0; pn.el.innerHTML = `<div class="loading">${engineMsg()}</div>`; build().then(() => V.go(0)); }));
+    };
+    pn.activate = () => onceReady(pn, build);
+    pn.show = i => {
+      if (!pn.pv) return;
+      const { nodes, root } = pn.pv, all = i >= nodes.length, cur = all ? null : nodes[i];
+      const tree = []; (function pre(x) { tree.push(x); x.kids.forEach(pre); })(nodes[nodes.length - 1]);
+      pn.el.querySelector('[data-r=tree]').innerHTML = tree.map(x => {
+        const n = x.n, mis = SQC.misestimate(n), loops = n['Actual Loops'] || 1;
+        const st = all ? 'done' : x.order < i ? 'done' : x.order === i ? 'cur' : 'todo';
+        return `<div class="pn ${st}" style="margin-left:${x.depth * 1.1}rem"><div class="pn-t"><span class="pn-o">${x.order + 1}</span>${esc(SQC.nodeTitle(n))}</div>
+          <div class="pn-m">est. ${fmtN(n['Plan Rows'])} row(s) · actual ${fmtN(n['Actual Rows'])}${loops > 1 ? ` × ${fmtN(loops)} loops` : ''} · cost ${fmtN(n['Total Cost'])}${mis >= 10 ? ` <span class="pn-bad">estimate off ×${Math.round(mis)}</span>` : ''}</div>
+          ${SQC.nodeDetails(n).map(([k, v]) => `<div class="pn-d"><b>${esc(k)}:</b> ${esc(v)}</div>`).join('')}</div>`;
+      }).join('');
+      const note = pn.el.querySelector('[data-r=note]');
+      if (all) {
+        const scans = nodes.filter(x => /Scan/.test(x.n['Node Type']));
+        const bad = nodes.filter(x => SQC.misestimate(x.n) >= 10);
+        const disk = nodes.filter(x => x.n['Sort Space Type'] === 'Disk' || x.n['Disk Usage'] > 0 || (x.n['Hash Batches'] || 1) > 1);
+        note.innerHTML = `<b>Whole plan.</b> Read it bottom-up: the numbered order is the order rows start flowing. Total estimated cost ${fmtN(root['Total Cost'])} (abstract units, roughly "page reads"), ${fmtN(root['Actual Rows'])} row(s) returned. ` +
+          `Table access: ${scans.map(x => esc(x.n['Node Type'] + (x.n['Relation Name'] ? ' on ' + x.n['Relation Name'] : ''))).join(', ') || 'none'}.` +
+          (bad.length ? ` <b>${bad.length} node(s) misestimated by 10× or more</b>: the planner chose this plan believing wrong row counts.` : ' Row estimates are within 10× everywhere.') +
+          (disk.length ? ` <b>Spilled to disk</b>: ${disk.map(x => esc(x.n['Node Type'])).join(', ')} did not fit in work_mem.` : '');
+        return;
+      }
+      const n = cur.n, type = n['Node Type'];
+      let t = `<b>Step ${i + 1}: ${esc(SQC.nodeTitle(n))}</b> ${SQC.NODE_NOTES[type] || ''}`;
+      if (cur.kids.length) t += ` It consumes the output of step${cur.kids.length > 1 ? 's' : ''} ${cur.kids.map(k => k.order + 1).join(' and ')}.`;
+      if (n['Rows Removed by Filter']) t += ` It read ${fmtN(n['Actual Rows'] + n['Rows Removed by Filter'])} row(s) and threw away ${fmtN(n['Rows Removed by Filter'])} of them with the filter${n['Rows Removed by Filter'] > 10 * Math.max(1, n['Actual Rows']) ? ': an index on the filtered column could skip them' : ''}.`;
+      if (n['Actual Loops'] > 1) t += ` It ran <b>${fmtN(n['Actual Loops'])} times</b> (once per outer row), ${fmtN(n['Actual Rows'])} row(s) each on average.`;
+      const mis = SQC.misestimate(n);
+      if (mis >= 10) t += ` <b>The planner expected ${fmtN(n['Plan Rows'])} row(s) but got ${fmtN(n['Actual Rows'])}</b>: plans built on wrong estimates pick the wrong join method or scan. Stale statistics (run ANALYZE) or correlated columns are the usual causes.`;
+      if (n['Sort Space Type'] === 'Disk') t += ` It <b>spilled to disk</b> (${esc(n['Sort Method'])}, ${fmtN(n['Sort Space Used'])} kB): raise work_mem, sort fewer rows, or read them presorted from an index.`;
+      else if (n['Sort Method']) t += ` Sort method: ${esc(n['Sort Method'])}, in memory.`;
+      if ((n['Hash Batches'] || 1) > 1) t += ` The hash table needed ${n['Hash Batches']} batches: it did not fit in memory and spilled.`;
+      if (type === 'Index Only Scan' && n['Heap Fetches']) t += ` ${fmtN(n['Heap Fetches'])} heap fetch(es): pages not yet marked all-visible still had to be checked in the table (VACUUM fixes that).`;
+      note.innerHTML = t;
+    };
+    return pn;
+  }
+
+  // ---------------------------------------------------------------- Index
+  // The index entries in key order, cut into small pages so the shape fits on screen.
+  function indexPane(V) {
+    const cfg = V.card.p.index;
+    const pn = { label: 'Index', unit: 'step', summaryLast: true, idx: 0, li: 0 };
+    pn.count = () => pn.iv ? (pn.iv.seek ? 4 : 1) + 1 : 0;
+    const build = async () => {
+      pn.iv = await SQC.indexView(cfg, V.card.run, pn.li);
+      const lk = pn.iv.lk;
+      pn.el.innerHTML = (cfg.lookups.length > 1 ? `<div class="stages">${cfg.lookups.map((l, i) => `<span class="stage-chip ${i === pn.li ? 'cur' : ''}" data-li="${i}">${esc(l.label)}</span>`).join('')}</div>` : '') +
+        `<div class="now-line">Index on <code>${esc(cfg.table)} (${esc(cfg.cols.join(', '))})</code> · lookup <code>WHERE ${esc(lk.where)}</code></div>` +
+        (lk.note ? `<p class="small">${lk.note}</p>` : '') +
+        `<div class="viz-now" data-r="note" style="margin:.4rem 0 .7rem"></div><div class="bt" data-r="tree"></div>
+        <p class="small muted">The entries are the real rows of <code>${esc(cfg.table)}</code>, sorted by PostgreSQL in index order (<code>ORDER BY ${esc(cfg.cols.join(', '))}</code>). The page layout is <b>illustrative</b>: a real B-tree page holds hundreds of entries and this table would fit in one page. What carries over is the rule: the tree can only jump to a <b>contiguous range of the key order</b>.</p>`;
+      pn.el.querySelectorAll('[data-li]').forEach(c => c.addEventListener('click', () => { pn.li = +c.dataset.li; pn.idx = 0; pn.el.innerHTML = `<div class="loading">${engineMsg()}</div>`; build().then(() => V.go(0)); }));
+    };
+    pn.activate = () => onceReady(pn, build);
+    pn.show = i => {
+      const iv = pn.iv; if (!iv) return;
+      const last = pn.count() - 1, all = i >= last;
+      const ek = e => e.key.map(k => k === null ? 'NULL' : k).join(', ');
+      // what is lit at this step
+      const litRoot = iv.seek && (all || i >= 0), litInner = iv.seek && (all || i >= 1), litLeaf = iv.seek && (all || i >= 2);
+      const scanAll = !iv.seek;
+      const showRange = all || (iv.seek ? i >= 3 : true);
+      const entry = e => {
+        let c = '';
+        if (showRange && (scanAll || e.s)) c = e.m ? 'hit' : 'checked';
+        return `<span class="bt-e ${c}">${esc(ek(e))}</span>`;
+      };
+      const sep = li => esc(ek(iv.leaves[li][0]));
+      let h = `<div class="bt-row"><div class="bt-node ${litRoot ? 'path' : ''}">root: ${iv.inner.slice(1).map(g => '≥ ' + sep(g.leaves[0])).join(' | ') || '(one child)'}</div></div>`;
+      h += `<div class="bt-row">${iv.inner.map((g, gi) => `<div class="bt-node ${litInner && gi === iv.firstInner ? 'path' : ''}">${g.leaves.slice(1).map(l => '≥ ' + sep(l)).join(' | ') || '·'}</div>`).join('')}</div>`;
+      h += `<div class="bt-row leaves">${iv.leaves.map((lf, li) => `<div class="bt-leaf ${litLeaf && li === iv.firstLeaf ? 'path' : ''}">${lf.map(entry).join('')}</div>`).join('<span class="bt-arrow">→</span>')}</div>`;
+      pn.el.querySelector('[data-r=tree]').innerHTML = h;
+      const note = pn.el.querySelector('[data-r=note]'), lk = iv.lk;
+      if (all) {
+        note.innerHTML = iv.seek
+          ? `<b>Index can seek.</b> One descent (root → inner page → leaf) lands on the first entry with <code>${esc(lk.seek)}</code>; the scan then walks right through ${iv.scanned} entr${iv.scanned === 1 ? 'y' : 'ies'} (shaded) and stops. ${iv.matched} of them satisfy the whole condition (green)${iv.scanned > iv.matched ? '; the others are checked and rejected' : ''}. ${iv.entries.length - iv.scanned} entries are never touched.`
+          : `<b>Index cannot seek.</b> The matching entries (green) are not one contiguous range of the key order, or the condition does not compare the leading index column directly, so there is no place to jump to. The only options are reading all ${iv.entries.length} entries or the whole table; PostgreSQL usually picks a Seq Scan.`;
+        return;
+      }
+      if (!iv.seek) { note.innerHTML = `<code>${esc(lk.where)}</code> gives the tree nothing to descend on. All entries are scanned (shaded); ${iv.matched} match (green), scattered through the key order.`; return; }
+      note.innerHTML = [
+        `<b>Root page.</b> Compare the search key with the separators and follow the child whose range can contain <code>${esc(lk.seek)}</code>.`,
+        `<b>Inner page.</b> Same again, one level down: pick the leaf whose key range contains the first match.`,
+        `<b>Leaf page.</b> Binary search inside the page finds the first entry with <code>${esc(lk.seek)}</code>. That took ${iv.inner.length > 1 ? 3 : 2} page reads, and it would still be 3–4 for millions of rows: that is the whole point of a B-tree.`,
+        `<b>Range scan.</b> Leaves are linked left to right, so the scan walks forward until the seek condition stops holding: ${iv.scanned} entr${iv.scanned === 1 ? 'y' : 'ies'} read, ${iv.matched} kept.`,
+      ][i];
+    };
+    return pn;
   }
 
   // ---------------------------------------------------------------- Window

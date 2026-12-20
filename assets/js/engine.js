@@ -35,10 +35,18 @@
     // run(sql, {before, after}) for one problem card: fresh tables, then the query.
     runner(card) {
       return (sql, opts = {}) => E.exclusive(async db => {
-        await db.exec(SQC.setupSQL(card.schemaName, card.setup));
-        if (opts.before) await db.exec(opts.before);
-        if (opts.after) await db.exec(card.p.sql);
-        return SQC.toResult(await db.exec(sql, { rowMode: 'array' }));
+        await SQC.execSetup(db, card.schemaName, card.setup);
+        if (!opts.tx) {
+          if (opts.before) await db.exec(opts.before);
+          if (opts.after) await db.exec(card.p.sql);
+          return SQC.toResult(await db.exec(sql, { rowMode: 'array' }));
+        }
+        // tx: run inside a transaction that is rolled back (plan experiments: CREATE INDEX, SET …)
+        await db.exec('BEGIN');
+        try {
+          if (opts.before) await db.exec(opts.before);
+          return SQC.toResult(await db.exec(sql, { rowMode: 'array' }));
+        } finally { await db.exec('ROLLBACK'); }
       });
     },
   };

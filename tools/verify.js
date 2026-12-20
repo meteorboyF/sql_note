@@ -65,7 +65,12 @@ function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n')
     const setup = (p.schema || '') + '\n' + (p.data || '');
     const run = async (sql, opts = {}) => {
       queriesRun++;
-      await db.exec(SQC.setupSQL(schema, setup));
+      await SQC.execSetup(db, schema, setup);
+      if (opts.tx) {
+        await db.exec('BEGIN');
+        try { if (opts.before) await db.exec(opts.before); return SQC.toResult(await db.exec(sql, { rowMode: 'array' })); }
+        finally { await db.exec('ROLLBACK'); }
+      }
       if (opts.before) await db.exec(opts.before);
       if (opts.after) await db.exec(p.sql);
       return SQC.toResult(await db.exec(sql, { rowMode: 'array' }));
@@ -109,6 +114,24 @@ function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n')
       if (rv && !rv.parts) bad('recursion view: could not split anchor / recursive part');
     }
     if (p.rows) await tryRun('per-row view failed', () => run(SQC.rowSql(p.rows)));
+    // Plan view: every variant runs EXPLAIN ANALYZE, and the node types it claims are really there.
+    for (const [vi, v] of (p.plans || []).entries()) {
+      if (!v.note) bad(`plan ${vi + 1} (${v.label}) has no note`);
+      const pv = await tryRun(`plan ${vi + 1} (${v.label}) failed`, () => SQC.planView(run, { sql: v.sql || SQC.cleanCode(p.sql), before: v.before }));
+      if (!pv) continue;
+      const types = SQC.planTypes(pv);
+      for (const e of v.expect || []) if (!types.includes(e)) bad(`plan ${vi + 1} (${v.label}): expected a "${e}" node, got ${types.join(' → ')}`);
+      for (const e of v.absent || []) if (types.includes(e)) bad(`plan ${vi + 1} (${v.label}): has a "${e}" node it says is absent`);
+      for (const re of v.match || []) if (!new RegExp(re).test(pv.text)) bad(`plan ${vi + 1} (${v.label}): text plan does not match /${re}/\n${pv.text}`);
+    }
+    // Index view: the seek part must be a contiguous range of the key order containing every match.
+    for (const [li, lk] of ((p.index && p.index.lookups) || []).entries()) {
+      const iv = await tryRun(`index view ${li + 1} failed`, () => SQC.indexView(p.index, run, li));
+      if (!iv) continue;
+      if (!iv.matched) bad(`index view ${li + 1} (${lk.label}): no entry matches`);
+      if (iv.seek && !iv.contiguous) bad(`index view ${li + 1} (${lk.label}): seek "${lk.seek}" is not a contiguous range of the index order`);
+      if (iv.seek && iv.entries.some(e => e.m && !e.s)) bad(`index view ${li + 1} (${lk.label}): rows match "${lk.where}" outside the seek range`);
+    }
     // Window view: every solution with a window function needs one, and each call it draws must
     // really be in the problem's SQL (solution, try-its or wrong queries), qualifiers aside.
     if (p.window === undefined && /\bOVER\s*\(/i.test(SQC.blankComments(p.sql || ''))) bad('the solution uses a window function but has no window view (add window: {…} or window: false)');

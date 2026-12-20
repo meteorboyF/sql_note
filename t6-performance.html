@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 6 · Performance — SQL Notes</title>
+<meta name="description" content="SQL performance on real PostgreSQL plans: EXPLAIN ANALYZE, scan types, join algorithms, B-tree, GIN and partial indexes, composite indexes and the leftmost-prefix rule, SARGability, sorting and work_mem, statistics, N+1, keyset pagination, partitioning.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=6">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 6 · Performance</span>
+<h1>Performance</h1>
+<p class="lead">A correct query can still be slow. Performance questions in interviews are about <b>reading plans</b>, knowing <b>what an index can and cannot do</b>, and spotting the usual traps: functions on indexed columns, deep OFFSETs, N+1 loops, stale statistics. Every problem here has a <b>Plan</b> tab with real <code>EXPLAIN ANALYZE</code> output from PostgreSQL, often in several variants (no index, an index, a better index) so you can compare.</p>
+<div class="callout tip"><div class="callout-title">Bigger tables for this tier</div><p>The <a href="data.html">shared tables</a> fit in one disk page, so every plan on them is a Seq Scan. Each problem here also builds <code>orders_big</code> (20 000 orders) and <code>customers_big</code> (2000 customers) with <code>generate_series</code>. The data is computed, not random, so you see exactly the plans described. Each plan variant runs inside a transaction that is rolled back, so its <code>CREATE INDEX</code> or <code>SET</code> never leaks into another variant.</p></div>
+
+<!-- ============================================================== 1 -->
+<h2 id="explain"><span class="secnum">1</span>EXPLAIN and EXPLAIN ANALYZE</h2>
+<pre class="sql">
+EXPLAIN SELECT …;                          -- the chosen plan with estimates; does not run the query
+EXPLAIN (ANALYZE, BUFFERS) SELECT …;       -- runs it: actual rows, loops, time, pages read
+BEGIN; EXPLAIN ANALYZE DELETE …; ROLLBACK; -- ANALYZE executes DML: wrap it
+</pre>
+<div class="table-scroll"><table class="tbl">
+<tr><th>In each node</th><th>Means</th><th>Look for</th></tr>
+<tr><td><code>cost=start..total</code></td><td>planner estimate, abstract units (≈ sequential page reads)</td><td>only to compare plans of the same query</td></tr>
+<tr><td><code>rows=</code> (estimate) vs <code>actual rows=</code></td><td>what the planner believed vs what happened, <b>per loop</b></td><td>gaps of 10× or more: wrong estimates → wrong plan</td></tr>
+<tr><td><code>loops=</code></td><td>how many times the node ran</td><td>inner side of a Nested Loop, SubPlans: total rows = rows × loops</td></tr>
+<tr><td><code>Rows Removed by Filter</code></td><td>rows read and then discarded</td><td>huge numbers on a Seq Scan → an index may help</td></tr>
+<tr><td><code>Sort Method … Disk</code>, <code>Batches &gt; 1</code></td><td>sort or hash spilled to disk</td><td>raise work_mem for the query, or avoid the sort</td></tr>
+</table></div>
+<p>Read plans <b>bottom-up</b>: leaves read tables, each parent consumes its children's rows, the root returns the result. The Plan tab numbers the nodes in that order.</p>
+<div data-id="t6-read-plan"></div>
+
+<!-- ============================================================== 2 -->
+<h2 id="scans"><span class="secnum">2</span>Scans and index types</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Scan</th><th>How</th><th>Best when</th></tr>
+<tr><td>Seq Scan</td><td>every page of the table, in order</td><td>a large share of rows qualifies, or the table is small</td></tr>
+<tr><td>Index Scan</td><td>B-tree descent, then each matching row from the table</td><td>few rows; also gives rows in index order (no Sort)</td></tr>
+<tr><td>Index Only Scan</td><td>only the index; the table is skipped</td><td>the index covers every needed column, table recently vacuumed</td></tr>
+<tr><td>Bitmap Index + Heap Scan</td><td>collect matching row locations, then read those pages in physical order</td><td>a moderate number of rows; combining several indexes (AND/OR)</td></tr>
+</table></div>
+<ul>
+<li><b>B-tree</b> (default): equality, ranges, ORDER BY, <code>LIKE 'abc%'</code>. <b>Hash</b>: equality only. <b>GIN</b>: "contains" on arrays, JSONB, full-text. <b>GiST</b>: geometry, ranges, nearest-neighbour. <b>BRIN</b>: tiny summaries per block range, for huge tables physically ordered by the column (append-only logs).</li>
+<li><b>Covering</b> indexes add the columns a query reads (<code>INCLUDE (…)</code>), enabling Index Only Scans. <b>Partial</b> indexes cover only rows matching a WHERE. <b>Expression</b> indexes index <code>lower(email)</code> or <code>(ts::date)</code>.</li>
+<li><b>Clustered vs non-clustered</b>: SQL Server and MySQL InnoDB store the table inside its primary-key B-tree (clustered); PostgreSQL stores tables as heaps, and every index, primary key included, points to row locations.</li>
+<li><b>Write amplification</b>: every index is updated on INSERT and DELETE, and on UPDATE of its columns (PostgreSQL's HOT updates avoid it when no indexed column changes). Index what queries need, not every column.</li>
+</ul>
+<h3 class="group-h" id="g-scan">Problems · scans and index types</h3>
+<div data-group="t6:scan"></div>
+
+<!-- ============================================================== 3 -->
+<h2 id="composite"><span class="secnum">3</span>Composite indexes: the leftmost-prefix rule</h2>
+<p>An index on <code>(a, b, c)</code> is sorted by a, then b within a, then c within b. It can seek on <code>a</code>, <code>a AND b</code>, <code>a AND b AND c</code>, and on equality of leading columns plus a range on the next one. It cannot seek on <code>b</code> or <code>c</code> alone. The <b>Index</b> tab draws the entries in key order and shows why: rows matching only the second column are scattered.</p>
+<div class="callout idea"><div class="callout-title">Choosing column order</div><ol><li>Columns compared with <code>=</code> first.</li><li>Then the column used for a range or ORDER BY.</li><li>Then columns only read (or put them in INCLUDE).</li></ol></div>
+<h3 class="group-h" id="g-composite">Problems · composite indexes</h3>
+<div data-group="t6:composite"></div>
+
+<!-- ============================================================== 4 -->
+<h2 id="sarg"><span class="secnum">4</span>SARGability</h2>
+<p>An index on <code>col</code> can only be used when the predicate compares <code>col</code> <b>itself</b> with something computable before the scan.</p>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Not SARGable</th><th>SARGable rewrite</th></tr>
+<tr><td><code>WHERE ts::date = '2024-03-10'</code></td><td><code>WHERE ts &gt;= '2024-03-10' AND ts &lt; '2024-03-11'</code></td></tr>
+<tr><td><code>WHERE EXTRACT(YEAR FROM ts) = 2024</code></td><td><code>WHERE ts &gt;= '2024-01-01' AND ts &lt; '2025-01-01'</code></td></tr>
+<tr><td><code>WHERE price * 1.2 &gt; 120</code></td><td><code>WHERE price &gt; 100</code></td></tr>
+<tr><td><code>WHERE lower(email) = …</code></td><td>an expression index on <code>lower(email)</code> (or citext)</td></tr>
+<tr><td><code>WHERE name LIKE '%son'</code></td><td>a trigram GIN index (<code>pg_trgm</code>), or store a reversed column</td></tr>
+<tr><td><code>WHERE COALESCE(x, 0) = 5</code></td><td><code>WHERE x = 5</code> (NULLs never equal 5 anyway)</td></tr>
+</table></div>
+<h3 class="group-h" id="g-sarg">Problems · SARGability</h3>
+<div data-group="t6:sarg"></div>
+
+<!-- ============================================================== 5 -->
+<h2 id="joins"><span class="secnum">5</span>Join algorithms and N+1</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Algorithm</th><th>Cost shape</th><th>Wins when</th></tr>
+<tr><td>Nested Loop</td><td>outer rows × inner lookup</td><td>small outer side, index on the inner join column; also non-equality joins</td></tr>
+<tr><td>Hash Join</td><td>build hash of one side + one pass over the other</td><td>large unsorted inputs joined on equality</td></tr>
+<tr><td>Merge Join</td><td>walk two sorted inputs together</td><td>both inputs already sorted (indexes) or needed sorted anyway</td></tr>
+</table></div>
+<h3 class="group-h" id="g-join">Problems · joins</h3>
+<div data-group="t6:join"></div>
+
+<!-- ============================================================== 6 -->
+<h2 id="mem"><span class="secnum">6</span>Memory, sorting and statistics</h2>
+<ul>
+<li><code>work_mem</code> is the memory <b>per sort or hash node</b>. Exceed it and the node spills to temporary files. Set it per session or query, not globally.</li>
+<li>The planner estimates from statistics gathered by <code>ANALYZE</code> (autovacuum runs it in the background). After bulk loads, run <code>ANALYZE</code> yourself. For correlated columns, <code>CREATE STATISTICS</code>.</li>
+<li>Sorts disappear when an index delivers rows in the needed order; under a LIMIT, even a full sort only keeps the top N.</li>
+</ul>
+<h3 class="group-h" id="g-mem">Problems · memory and estimates</h3>
+<div data-group="t6:mem"></div>
+
+<!-- ============================================================== 7 -->
+<h2 id="paging"><span class="secnum">7</span>Pagination</h2>
+<pre class="sql">
+-- OFFSET: reads and discards every earlier row; pages shift when rows are inserted
+SELECT … ORDER BY created_at, id LIMIT 20 OFFSET 2000;
+-- keyset / seek: index (created_at, id); the client sends the last row's key
+SELECT … WHERE (created_at, id) > (:last_created_at, :last_id) ORDER BY created_at, id LIMIT 20;
+</pre>
+<h3 class="group-h" id="g-page">Problems · pagination</h3>
+<div data-group="t6:page"></div>
+
+<!-- ============================================================== 8 -->
+<h2 id="partition"><span class="secnum">8</span>Partitioning and sharding</h2>
+<ul>
+<li><b>RANGE</b> (by date: the common case), <b>LIST</b> (by region, tenant), <b>HASH</b> (spread evenly by key).</li>
+<li><b>Pruning</b> skips partitions the WHERE clause rules out, at planning time or at run time for parameters. It needs a filter on the partition key, written SARGably.</li>
+<li>Main wins: dropping or archiving old data instantly (<code>DROP TABLE orders_2023_01</code> or DETACH), smaller per-partition indexes, scans of only the recent months.</li>
+<li><b>Sharding</b> puts partitions on different servers: scales writes and storage, but cross-shard joins, transactions and unique constraints become hard. Pick the shard key so most queries hit one shard (tenant id, user id).</li>
+</ul>
+<h3 class="group-h" id="g-part">Problems · partitioning</h3>
+<div data-group="t6:part"></div>
+
+<h2 id="cheat"><span class="secnum">✓</span>Tier 6 cheat sheet</h2>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Symptom in the plan</th><th>Likely fix</th></tr>
+<tr><td>Seq Scan with a huge "Rows Removed by Filter"</td><td>an index on the filter column (SARGable predicate)</td></tr>
+<tr><td>Index exists but Seq Scan is used</td><td>function on the column; low selectivity (then the Seq Scan is right); type mismatch</td></tr>
+<tr><td>estimate vs actual off by 10×+</td><td>ANALYZE; extended statistics; simpler predicates</td></tr>
+<tr><td>Nested Loop with a big loops count</td><td>index on the inner join column, or fix the estimate so a Hash Join is chosen</td></tr>
+<tr><td>Sort … external merge Disk</td><td>more work_mem for the query; an index in the sort order; LIMIT</td></tr>
+<tr><td>SubPlan with loops = N</td><td>rewrite the correlated subquery as a join / pre-aggregate</td></tr>
+<tr><td>Index Scan producing thousands of rows for a small page</td><td>keyset pagination instead of OFFSET</td></tr>
+<tr><td>Append over every partition</td><td>filter on the partition key</td></tr>
+</table></div>
+
+<p class="foot">SQL Notes · Tier 6. Every query and every plan claim on this page is checked by <code>tools/verify.js</code> on PostgreSQL (PGlite): solutions against their expected output, and each plan variant for the node types its note describes. Plans come from PGlite (PostgreSQL 19 compiled to WebAssembly, single process): there are no parallel workers, and timings are omitted because they vary per run. A production server with other settings and data sizes can choose differently. Problems are described in our own words; links go to the original sites.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=5"></script>
+<script src="assets/js/site.js?v=5"></script>
+<script src="assets/js/engine.js?v=5"></script>
+<script src="assets/js/viz.js?v=5"></script>
+<script src="assets/data/shared.js?v=5"></script>
+<script src="assets/data/t6.js?v=5"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

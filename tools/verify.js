@@ -13,6 +13,9 @@
 //   6. checks that every page references only problems that exist, and every problem is on a page
 //
 // Usage: node tools/verify.js [filter]      (filter = substring of a problem id)
+// Without a filter the problems are shared out over 4 processes (each with its own PGlite); the
+// parent fails unless every process reports and together they covered every problem.
+// VERIFY_JOBS=1 runs everything in one process.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -21,6 +24,8 @@ const SQC = require('../assets/js/core.js');
 
 const ROOT = path.join(__dirname, '..');
 const filter = process.argv[2] || '';
+const PART = process.env.VERIFY_PART ? process.env.VERIFY_PART.split('/').map(Number) : null; // "i/n"
+const JOBS = Math.max(1, Number(process.env.VERIFY_JOBS) || 4);
 
 function loadItems() {
   const items = [];
@@ -37,28 +42,82 @@ function loadItems() {
 
 function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n'); }
 
+// Which part checks which problem: heaviest first (by recorded approach times), each to the lightest part.
+function shareOut(items, n) {
+  const weight = p => 100 + 300 * (p.txns || []).length + 2 * ((p.bench && p.bench.rows) || []).reduce((a, r) => a + r.ms, 0);
+  const load = Array(n).fill(0), part = Array(items.length);
+  items.map((p, i) => [weight(p), i]).sort((a, b) => b[0] - a[0] || a[1] - b[1]).forEach(([w, i]) => {
+    const k = load.indexOf(Math.min(...load)); load[k] += w; part[i] = k;
+  });
+  return part;
+}
+async function parallel(n) {
+  const t0 = Date.now(), total = loadItems().length;
+  const parts = await Promise.all(Array.from({ length: n }, (_, i) => new Promise(done => {
+    const c = require('child_process').spawn(process.execPath, [__filename], { env: { ...process.env, VERIFY_PART: `${i}/${n}` }, stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = ''; c.stdout.on('data', d => { out += d; });
+    c.on('close', code => {
+      const m = out.match(/^@@(\{.*\})$/m);
+      done({ code, sum: m ? JSON.parse(m[1]) : null, text: out.replace(/^@@.*\n?/m, '') });
+    });
+  })));
+  const T = { pass: 0, fail: 0, stages: 0, queries: 0, approaches: 0, txn: 0, skipped: 0, srv: '', pg: '' };
+  let broken = 0;
+  parts.forEach((p, i) => {
+    if (p.text.trim()) console.log(p.text.trim() + '\n');
+    if (!p.sum) { broken++; console.log(`✗ part ${i + 1} of ${n} ended without a report (exit code ${p.code})`); return; }
+    if (p.code && !p.sum.fail) { broken++; console.log(`✗ part ${i + 1} of ${n} exited with code ${p.code}`); }
+    for (const k of Object.keys(T)) if (typeof T[k] === 'number') T[k] += p.sum[k]; else T[k] = T[k] || p.sum[k];
+  });
+  const seen = parts.reduce((a, p) => a + (p.sum ? p.sum.seen : 0), 0);
+  if (seen !== total) { broken++; console.log(`✗ only ${seen} of ${total} problems were checked`); }
+  report(T, broken, t0, ` with ${n} processes`);
+  process.exit(T.fail || broken ? 1 : 0);
+}
+function report(T, broken, t0, how) {
+  const txn = T.txn || T.skipped ? `, ${T.txn} timelines on PostgreSQL ${T.srv}${T.skipped ? ` (${T.skipped} NOT re-checked)` : ''}` : '';
+  console.log(`${T.fail || broken ? 'FAILED' : 'OK'} — ${T.pass} problems passed, ${T.fail + broken} failure(s); ${T.stages} stages, ${T.queries} queries${T.approaches ? `, ${T.approaches} approaches compared at scale` : ''}${txn} in ${((Date.now() - t0) / 1000).toFixed(1)}s${how} (PGlite ${T.pg})`);
+}
+
 (async () => {
+  if (!filter && !PART && JOBS > 1) return parallel(JOBS);
   const { PGlite } = await import('@electric-sql/pglite');
   const t0 = Date.now();
   const db = new PGlite({ parsers: SQC.PARSERS });
   await db.exec(`SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET IntervalStyle = 'postgres'`);
   const items = loadItems();
   const ids = new Set();
+  const share = PART ? shareOut(items, PART[1]) : null;
+  const mine = (p, i) => (filter ? p.id.includes(filter) : !PART || share[i] === PART[0]);
+  const allIds = items.map(p => p.id);
+  let seen = 0;
   let fail = 0, pass = 0, stagesRun = 0, queriesRun = 0;
   const errs = [];
 
   // Transaction timelines need several real sessions: a throwaway PostgreSQL server (tools/sessions.js).
   let srv = null, txnSkipped = 0, txnRun = 0;
-  if (items.some(p => p.txns && (!filter || p.id.includes(filter)))) {
+  if (items.some(p => p.txns && mine(p, items.indexOf(p)))) {
     srv = await require('./sessions.js').start();
     if (srv) process.on('exit', () => { if (srv) srv.stop(); });
     if (!srv) console.warn('WARNING: no PostgreSQL server binaries found: transaction timelines are NOT re-checked (set PG_BIN).');
   }
-  for (const p of items) {
-    if (filter && !p.id.includes(filter)) continue;
+  // Approaches are also compared on a scaled copy of the shared tables (schema "scale"), built once.
+  let scaleReady = false, approachesRun = 0;
+  const bench = [];
+  const scaleRun = async (sql, before) => {
+    if (!scaleReady) { await SQC.execSetup(db, SQC.SCALE_SCHEMA, SQC.SCALE_SQL); scaleReady = true; }
+    queriesRun++;
+    await db.exec(`SET search_path TO ${SQC.SCALE_SCHEMA}, public`);
+    await db.exec('BEGIN');
+    try { if (before) await db.exec(before); return SQC.toResult(await db.exec(sql, { rowMode: 'array' })); }
+    finally { await db.exec('ROLLBACK'); }
+  };
+  for (const [pi, p] of items.entries()) {
+    if (!mine(p, pi)) continue;
+    seen++;
     const problems = [];
     const bad = m => problems.push(m);
-    if (ids.has(p.id)) bad('duplicate id');
+    if (allIds.indexOf(p.id) !== pi) bad('duplicate id');
     ids.add(p.id);
     for (const f of ['id', 'group', 'title', 'prompt', 'idea', 'sql']) if (!p[f]) bad(`missing field "${f}"`);
     if (!p.expected && !p.noExpected) bad('missing expected output');
@@ -192,12 +251,50 @@ function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n')
         catch (e) { if (w.error && !new RegExp(w.error, 'i').test(e.message)) bad(`wrong query ${i + 1} failed with "${e.message}", expected /${w.error}/`); }
       }
     }
+    // 7. several approaches: each must give the solution's answer on the shop data and at scale, and a
+    //    'best' approach must not do more plan work at scale than any approach marked 'avoid'.
+    if (p.approaches) {
+      const A = p.approaches;
+      if (A[0].sql) bad('approaches[0] must be the solution itself (no sql)');
+      if (!A.some(a => a.verdict === 'best')) bad('no approach has verdict "best"');
+      if (!p.verdict) bad('approaches need a "verdict" summary');
+      const mainScale = await tryRun('solution failed at scale', () => scaleRun(p.sql));
+      if (mainScale && !mainScale.rows.length) bad('solution returns no rows at scale, so the comparison proves nothing');
+      for (const [i, a] of A.entries()) {
+        approachesRun++;
+        const label = `approach ${i + 1} (${a.name})`;
+        if (!['best', 'good', 'situational', 'avoid'].includes(a.verdict)) bad(`${label}: bad verdict "${a.verdict}"`);
+        if (!a.why) bad(`${label}: no "why"`);
+        if (a.sql) {
+          const r = await tryRun(`${label} failed`, () => run(a.sql, { before: a.before, tx: !!a.before }));
+          if (r && expected) { const c = SQC.compare(r, expected, ordered && SQC.endsWithOrderBy(a.sql)); if (!c.ok) bad(`${label}: output differs from expected${c.msg ? ' — ' + c.msg : ''}\n    missing:\n${fmtRows(c.missing)}\n    extra:\n${fmtRows(c.extra)}`); }
+          const rs = await tryRun(`${label} failed at scale`, () => scaleRun(a.sql, a.before));
+          if (rs && mainScale) { const c = SQC.compare(rs, mainScale, false); if (!c.ok) bad(`${label}: at scale it gives a different answer from the solution (${c.missing.length} missing, ${c.extra.length} extra), e.g.\n${fmtRows(c.missing.slice(0, 3))}\n${fmtRows(c.extra.slice(0, 3))}`); }
+        }
+      }
+      const st = await tryRun('measuring approaches at scale failed', () => SQC.measureApproaches(p, scaleRun));
+      const rec = p.bench && p.bench.rows;
+      if (!rec) bad(`approaches are not measured yet: add bench: '?bench' and run node tools/bench.js ${'assets/data/' + p._file}`);
+      if (st && rec) {
+        bench.push([p.id, A.map((a, i) => `${a.name} [${a.verdict}] work=${st[i].work} cost=${st[i].cost} ${st[i].ms}ms`)]);
+        st.forEach((x, i) => {
+          const r = rec[i];
+          if (!r) { bad(`approach ${i + 1} (${A[i].name}) has no recorded measurement: re-run tools/bench.js`); return; }
+          if (r.work !== x.work || Math.abs(r.cost - x.cost) > 0.01 || r.types.join('|') !== x.types.join('|'))
+            bad(`approach ${i + 1} (${A[i].name}): recorded measurement changed (work ${r.work} → ${x.work}, cost ${r.cost} → ${x.cost}${r.types.join('|') !== x.types.join('|') ? ', plan shape changed' : ''}); re-run tools/bench.js --all and re-read the verdicts`);
+        });
+        if (rec.length !== A.length) bad(`${rec.length} recorded measurements for ${A.length} approaches`);
+        const worst = Math.min(...A.map((a, i) => a.verdict === 'avoid' ? st[i].work : Infinity));
+        A.forEach((a, i) => { if (a.verdict === 'best' && st[i].work > worst) bad(`approach "${a.name}" is marked best but does more work at scale (${st[i].work}) than an approach marked avoid (${worst})`); });
+      }
+    }
     if (problems.length) { fail++; errs.push(`✗ ${p.id} (${p._file})\n  - ${problems.join('\n  - ')}`); }
     else pass++;
   }
 
   // 6. pages ↔ problems
-  if (!filter) {
+  if (!filter && (!PART || PART[0] === 0)) {
+    allIds.forEach(id => ids.add(id));
     const used = new Set();
     for (const f of fs.readdirSync(ROOT).filter(f => f.endsWith('.html'))) {
       const html = fs.readFileSync(path.join(ROOT, f), 'utf8');
@@ -215,10 +312,12 @@ function fmtRows(r) { return r.map(x => '      ' + JSON.stringify(x)).join('\n')
     for (const p of items) if (!used.has(p.id)) { fail++; errs.push(`✗ ${p.id}: not shown on any page (group "${p.group}")`); }
   }
 
+  if (process.env.SHOW_BENCH) for (const [id, lines] of bench) console.log(`· ${id}\n    ${lines.join('\n    ')}`);
   if (errs.length) console.log(errs.join('\n\n') + '\n');
   const srvVer = srv ? srv.version.split(' ')[0] : '';
   if (srv) { srv.stop(); srv = null; }
-  const txnMsg = txnRun || txnSkipped ? `, ${txnRun} timelines on PostgreSQL ${srvVer}${txnSkipped ? ` (${txnSkipped} NOT re-checked)` : ''}` : '';
-  console.log(`${fail ? 'FAILED' : 'OK'} — ${pass} problems passed, ${fail} failure(s); ${stagesRun} stages, ${queriesRun} queries${txnMsg} in ${((Date.now() - t0) / 1000).toFixed(1)}s (PGlite ${(await db.query('show server_version')).rows[0].server_version})`);
+  const T = { pass, fail, stages: stagesRun, queries: queriesRun, approaches: approachesRun, txn: txnRun, skipped: txnSkipped, srv: srvVer, pg: (await db.query('show server_version')).rows[0].server_version };
+  if (PART) await new Promise(r => process.stdout.write('@@' + JSON.stringify({ ...T, seen }) + '\n', r));
+  else report(T, 0, t0, '');
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(2); });

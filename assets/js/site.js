@@ -33,6 +33,7 @@
     { href: 't6-performance.html', label: '6 · Performance' },
     { href: 't7-internals.html', label: '7 · Internals' },
     { href: 't8-modeling.html', label: '8 · Modeling' },
+    { href: 't9-approaches.html', label: '9 · Approaches' },
     { href: 'dialects.html', label: 'Dialects' },
     { href: 'playbook.html', label: 'Playbook' },
     { href: 'practice.html', label: 'Practice' },
@@ -160,6 +161,7 @@
         h += `<div class="tryit"><div class="q">${d.label}</div><pre class="codeblock">${SQ.hl(d.sql.trim())}</pre>${d.note ? `<p class="small">${d.note}</p>` : ''}<button class="btn sm" data-role="demo" data-i="${i}">▶ Run</button><div data-role="demo-out-${i}"></div></div>`;
       });
     }
+    if (p.approaches) h += approachesHTML(p);
     h += `<div class="sec-h">${p.pipeline === false ? 'See how PostgreSQL runs it' : 'Run it clause by clause'}</div><div data-role="viz"></div>`;
     if (exp) h += `<div class="sec-h">Expected output</div>${SQ.table(exp)}<div class="rt-cap">${exp.rows.length} row(s)${(p.ordered !== undefined ? p.ordered : SQC.endsWithOrderBy(p.sql)) ? ' · order matters' : ' · any row order is accepted'}</div>`;
     if ((p.mistakes && p.mistakes.length) || (p.wrong && p.wrong.length)) {
@@ -185,6 +187,87 @@
     return h;
   }
 
+  // ---------------------------------------------------------------- several ways to solve it
+  // approaches: [{name, sql?, verdict: best|good|situational|avoid, why, before?}]. The first one
+  // without sql is the solution above. Every approach is checked by tools/verify.js: same answer as
+  // the solution on the shop data AND on the scaled copy; and a 'best' approach must do no more
+  // plan work than any 'avoid' one at scale.
+  const VERDICT = { best: ['best choice', 'v-best'], good: ['fine', 'v-good'], situational: ['depends', 'v-sit'], avoid: ['avoid at scale', 'v-avoid'] };
+  const apSql = (p, a) => a.sql || p.sql;
+  // Display-only layout for one-line SQL: a new line before each clause of a query or subquery,
+  // indented by subquery depth. Clauses inside OVER (…) or function calls stay on their line.
+  const CLAUSE = /^(SELECT|FROM|WHERE|GROUP BY|HAVING|ORDER BY|LIMIT|FETCH FIRST|LEFT JOIN|CROSS JOIN LATERAL|CROSS JOIN|JOIN|UNION ALL|UNION|EXCEPT|INTERSECT|WINDOW)\b/i;
+  function layoutSql(sql) {
+    sql = sql.trim();
+    if (sql.includes('\n') || sql.length < 90) return sql;
+    const stack = []; let out = '', q = false;
+    for (let i = 0; i < sql.length; i++) {
+      const ch = sql[i];
+      if (ch === "'") q = !q;
+      if (!q) {
+        if (ch === '(') { stack.push(/^\(\s*(SELECT|WITH)\b/i.test(sql.slice(i))); out += ch; if (stack[stack.length - 1]) { out += '\n' + '  '.repeat(stack.length); while (sql[i + 1] === ' ') i++; } continue; }
+        if (ch === ')') { const sub = stack.pop(); if (sub) out = out.replace(/\s*$/, '') + '\n' + '  '.repeat(stack.length); out += ch; continue; }
+        if (ch === ' ' && (!stack.length || stack[stack.length - 1])) {
+          const m = sql.slice(i + 1).match(CLAUSE);
+          if (m && !(m[1].toUpperCase() === 'SELECT' && /\($/.test(out))) { out += '\n' + '  '.repeat(stack.length) + m[1]; i += m[1].length; continue; }
+          if (!stack.length && /^\w+ AS \(/i.test(sql.slice(i + 1)) && /,$/.test(out)) { out += '\n'; continue; }
+        }
+      }
+      out += ch;
+    }
+    // Long column lists: one column per line (split at commas outside parentheses and strings).
+    return out.split('\n').map(line => {
+      if (line.length <= 100) return line;
+      const pad = line.match(/^ */)[0] + '  '; let r = '', d = 0, str = false;
+      for (const c of line) {
+        if (c === "'") str = !str; else if (!str && c === '(') d++; else if (!str && c === ')') d--;
+        if (c === ' ' && !str && d === 0 && r.endsWith(',')) r += '\n' + pad; else r += c;
+      }
+      return r;
+    }).join('\n');
+  }
+  function approachesHTML(p) {
+    const A = p.approaches;
+    let h = `<div class="sec-h">${A.length} ways to solve it, compared</div><div class="ap">`;
+    h += `<div class="ap-chips" role="tablist">${A.map((a, i) => `<button class="ap-chip${i ? '' : ' on'}" data-role="ap-tab" data-i="${i}" role="tab"><span>${esc(a.name)}</span><span class="vpill ${VERDICT[a.verdict][1]}">${VERDICT[a.verdict][0]}</span></button>`).join('')}</div>`;
+    A.forEach((a, i) => {
+      h += `<div class="ap-panel" data-ap="${i}"${i ? ' hidden' : ''}>`;
+      h += a.sql ? `<pre class="codeblock">${SQ.hl(layoutSql(SQC.cleanCode(a.sql)))}</pre>` : `<p class="small muted" style="margin:.2rem 0">This is the solution above.</p>`;
+      if (a.before) h += `<p class="small">Needs: <code>${esc(a.before.trim())}</code></p>`;
+      h += `<div class="ap-why">${a.why}</div>`;
+      if (a.sql) h += `<button class="btn sm" data-role="ap-run" data-i="${i}">▶ Run on the shop data</button><div data-role="ap-out-${i}"></div>`;
+      h += `</div>`;
+    });
+    const rec = p.bench && p.bench.rows;
+    const slow = rec ? rec.filter(r => r.work > SLOW).length : 0;
+    h += `<div class="sec-h small-h">Measured on bigger data</div><div class="ap-bench"><div data-role="ap-bench-out">${rec ? benchHTML(p, rec, null) : ''}</div>
+      <button class="btn sm" data-role="ap-bench" data-slow="0">⏱ Re-measure in your browser</button>${slow ? `<button class="btn sm" data-role="ap-bench" data-slow="1">…including the ${slow} slow one${slow > 1 ? 's' : ''}</button>` : ''}
+      <span class="small muted">The first run builds the bigger tables (a few seconds).${slow ? ' Slow approaches are skipped unless you ask: they freeze the page while they run.' : ''}</span></div>`;
+    if (p.verdict) h += `<div class="callout idea"><div class="callout-title">Which one to use</div>${p.verdict}</div>`;
+    return h + '</div>';
+  }
+  const fmtN = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e4 ? Math.round(n / 1e3) + 'k' : String(n);
+  const SLOW = 1e6; // rows of work above which a live re-run takes seconds in the browser
+  function benchHTML(p, rec, live) {
+    const max = Math.max(...rec.map(s => s.work || 0), 1);
+    const ms = x => x < 10 ? x.toFixed(1) : String(Math.round(x));
+    let h = `<div class="table-scroll"><table class="tbl ap-tbl"><tr><th>Approach</th><th>Rows of work <span class="muted">(fewer is better)</span></th><th>Planner cost</th><th>Time when recorded</th>${live ? '<th>Time in your browser</th>' : ''}<th>Plan</th></tr>`;
+    rec.forEach((s, i) => {
+      const a = p.approaches[i], v = VERDICT[a.verdict];
+      const w = Math.max(1.5, 100 * s.work / max);
+      let lv = '';
+      if (live) {
+        const L = live[i];
+        lv = `<td class="mono small">${!L ? '<span class="muted">skipped</span>' : L.err ? SQ.errHTML(L.err) : ms(L.ms) + ' ms' + (L.work === s.work ? ' <span class="ok-msg" title="same rows of work as recorded">✓</span>' : ` <span class="bad-msg">work ${fmtN(L.work)}, differs from the recording</span>`)}</td>`;
+      }
+      h += `<tr><td><b>${esc(a.name)}</b><br><span class="vpill ${v[1]}">${v[0]}</span></td>
+        <td><div class="ap-bar"><span class="${v[1]}" style="width:${w.toFixed(1)}%"></span></div><span class="mono small">${fmtN(s.work)}</span></td>
+        <td class="mono small">${Math.round(s.cost).toLocaleString('en')}</td><td class="mono small">${ms(s.ms)} ms</td>${lv}
+        <td class="small"><details><summary>${esc(s.types[0])}${s.types.length > 1 ? ' …' : ''}</summary>${s.types.map(t => esc(t)).join('<br>')}</details></td></tr>`;
+    });
+    return h + `</table></div><p class="small muted">Each approach ran with <code>EXPLAIN ANALYZE</code> on a generated copy of the six tables about 270 times bigger (29,000 rows instead of 108; orders 6,000, order lines 9,000, events 12,000; same columns and the same kinds of NULLs and duplicates). Every approach returned exactly the solution's rows there too. <b>Rows of work</b> adds up, for every node of the real plan, the rows it produced plus the rows it read and threw away, times how often it ran. It is exact and repeatable, so <code>tools/verify.js</code> re-measures it before every commit and fails if it changes. It counts rows, not the effort per row: a sort, or one index descent per outer row, costs more than its row count suggests. <b>Planner cost</b>, PostgreSQL's own estimate, does weigh that, so read the two together. Times were recorded with PGlite ${esc(p.bench.pg)} under Node and vary by machine; a real server is much faster, but the ratios hold.</p>`;
+  }
+
   // A card's live state: editable setup + query shared by every tab.
   function makeCard(p, el) {
     const card = { p, el, setup: (p.schema || '').trim() + '\n\n' + (p.data || '').trim(), sql: SQC.cleanCode(p.sql).trim(), origSql: p.sql, schemaName: 'p_' + p.id.replace(/\W/g, '_') };
@@ -202,6 +285,7 @@
     });
   }
   SQ.fillSamples = fillSamples;
+  SQ.layoutSql = layoutSql;
 
   function openCard(el, scroll, lazy) {
     const p = SQ.byId[el.dataset.pid];
@@ -232,6 +316,34 @@
           const c = exp ? SQC.compare(r, exp, SQC.endsWithOrderBy(w.sql)) : null;
           out.innerHTML = `<div class="rt-cap">PostgreSQL returned ${r.rows.length} row(s)${c && !c.ok ? ' — <b class="bad-msg">not the expected answer</b>' : ''}:</div>` + SQ.table(r);
         }).catch(err => { out.innerHTML = SQ.errHTML(err); });
+      }
+      if (role === 'ap-tab') {
+        el.querySelectorAll('.ap-chip').forEach(c => c.classList.toggle('on', c === b));
+        el.querySelectorAll('.ap-panel').forEach(x => { x.hidden = x.dataset.ap !== b.dataset.i; });
+      }
+      if (role === 'ap-run') {
+        const a = p.approaches[+b.dataset.i], out = el.querySelector(`[data-role=ap-out-${b.dataset.i}]`);
+        out.innerHTML = '<span class="loading">running…</span>';
+        card.run(a.sql, { before: a.before, tx: !!a.before }).then(r => {
+          const exp = SQC.parseExpected(p.expected);
+          out.innerHTML = SQ.diffHTML(r, exp, SQC.endsWithOrderBy(a.sql));
+        }).catch(err => { out.innerHTML = SQ.errHTML(err); });
+      }
+      if (role === 'ap-bench') {
+        const out = el.querySelector('[data-role=ap-bench-out]');
+        const rec = p.bench.rows, withSlow = b.dataset.slow === '1';
+        el.querySelectorAll('[data-role=ap-bench]').forEach(x => { x.disabled = true; });
+        const live = [];
+        const step = i => {
+          if (i >= p.approaches.length) { el.querySelectorAll('[data-role=ap-bench]').forEach(x => { x.disabled = false; }); out.innerHTML = benchHTML(p, rec, live); return; }
+          const a = p.approaches[i];
+          if (!withSlow && rec[i].work > SLOW) { live.push(null); step(i + 1); return; }
+          out.innerHTML = `<div class="loading">${SQ.engine.scaleBuilt ? '' : 'Building the bigger tables, then '}measuring approach ${i + 1} of ${p.approaches.length}: ${esc(a.name)}${rec[i].work > SLOW ? ' (slow on purpose)' : ''}…</div>`;
+          SQ.engine.scale(SQC.benchSql(apSql(p, a)), a.before)
+            .then(r => { const st = SQC.benchStats(r); live.push({ work: st.work, ms: r.ms }); }, err => live.push({ err }))
+            .then(() => setTimeout(() => step(i + 1), 0));
+        };
+        step(0);
       }
       if (role === 'demo') {
         const d = p.demos[+b.dataset.i], out = el.querySelector(`[data-role=demo-out-${b.dataset.i}]`);

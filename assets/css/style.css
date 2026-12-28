@@ -316,3 +316,25 @@ details.schema-ddl pre { margin-top: .4rem; }
 .tx-rel { margin-top: .25rem; color: #4338ca; font-size: .78rem; font-weight: 600; }
 .tx-out { margin: .2rem 0 0; font-size: .75rem; }
 .tx .rt-wrap { margin-top: .2rem; }
+/* ---------- several ways to solve it */
+.ap { margin: .4rem 0 1rem; }
+.ap-chips { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .6rem; }
+.ap-chip { display: inline-flex; align-items: center; gap: .45rem; font: 600 .8rem var(--sans, inherit); border: 1px solid var(--border); background: var(--surface); color: var(--text); padding: .35rem .6rem; border-radius: 8px; cursor: pointer; }
+.ap-chip:hover { border-color: var(--accent); }
+.ap-chip.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.ap-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: .7rem .9rem; background: var(--surface); }
+.ap-why { margin: .4rem 0 .6rem; }
+.ap-why p:first-child { margin-top: 0; }
+.vpill { font-size: .68rem; font-weight: 700; padding: .1rem .45rem; border-radius: 999px; white-space: nowrap; }
+.vpill.v-best { background: var(--green-soft); color: var(--green); }
+.vpill.v-good { background: #e8f2ff; color: #1f6fd1; }
+.vpill.v-sit { background: var(--amber-soft); color: var(--amber); }
+.vpill.v-avoid { background: var(--red-soft); color: var(--red); }
+.ap-bench { margin: .8rem 0; display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.ap-bench > div { flex: 1 1 100%; min-width: 0; max-width: 100%; }
+.ap-tbl td { vertical-align: top; }
+.ap-bar { height: 10px; background: var(--surface-2); border-radius: 5px; overflow: hidden; min-width: 90px; margin: .25rem 0 .15rem; }
+.ap-bar span { display: block; height: 100%; border-radius: 5px; }
+.ap-bar .v-best { background: var(--green); } .ap-bar .v-good { background: #1f6fd1; } .ap-bar .v-sit { background: var(--amber); } .ap-bar .v-avoid { background: var(--red); }
+.mono { font-family: 'JetBrains Mono', monospace; }
+.sec-h.small-h { font-size: .68rem; margin-top: .9rem; }

@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tier 9 · One problem, many solutions — SQL Notes</title>
+<meta name="description" content="Classic SQL interview problems each solved several ways, every approach checked for the same answer and measured on bigger data, with a verdict on which to use and why.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="assets/css/style.css?v=8">
+</head>
+<body>
+<header class="top"></header>
+<div class="layout">
+<aside class="toc"></aside>
+<main><section>
+
+<span class="badge">Tier 9 · Compare approaches</span>
+<h1>One problem, many solutions</h1>
+<p class="lead">Getting a correct answer is the minimum. Strong candidates know <b>two or three</b> ways to write it, say which they would ship, and explain why, with NULLs, ties, indexes and table size in mind. Every problem on this page does exactly that.</p>
+<div class="callout dialect"><div class="callout-title">How the comparisons are checked</div><p>Each problem's approaches all run on the shop data (and must give the expected answer), then again on a generated copy about <b>270 times bigger</b> (29,000 rows instead of 108) with the same columns and the same kinds of NULLs and duplicates. There they must return exactly the solution's rows, which catches approaches that only work by luck on a dozen rows. Each one is measured with <code>EXPLAIN ANALYZE</code>; the numbers are recorded by <code>tools/bench.js</code> and re-measured by <code>tools/verify.js</code> before every commit, which fails if a number changes or if an approach marked <b>best</b> does more work than one marked <b>avoid</b>. The verdicts were written <i>after</i> reading the numbers, and in several places the numbers corrected the textbook story.</p></div>
+
+<h2 id="decide"><span class="secnum">1</span>How to choose between correct answers</h2>
+<ol>
+<li><b>Correct under the nasty cases first</b>: NULLs (NOT IN), ties (ROW_NUMBER vs RANK), duplicates (joins that fan out), missing rows (LAG across a gap). A fast wrong answer loses the interview.</li>
+<li><b>Linear beats quadratic</b>: a correlated subquery that scans a table per outer row, or a self-join on <code>&lt;=</code>, grows with the <i>square</i> of the data. Window functions, GROUP BY and hash joins grow linearly.</li>
+<li><b>Indexes change the ranking</b>: "for each X, find its top row" (LATERAL … LIMIT 1, correlated lookups) is terrible without an index and excellent with one. Say which index you assume.</li>
+<li><b>Then clarity and portability</b>: when the work is equal (FILTER vs SUM(CASE), NOT EXISTS vs LEFT JOIN IS NULL), pick what the reader and the target database understand.</li>
+</ol>
+<div class="table-scroll"><table class="tbl">
+<tr><th>Slow pattern</th><th>Linear replacement</th></tr>
+<tr><td>correlated <code>(SELECT MAX …)</code> / <code>(SELECT COUNT …)</code> per row</td><td>window function (<code>ROW_NUMBER</code>, <code>RANK</code>, <code>COUNT() OVER</code>) or aggregate + join</td></tr>
+<tr><td>self-join on <code>t2.day &lt;= t1.day</code> for running totals</td><td><code>SUM() OVER (ORDER BY …)</code></td></tr>
+<tr><td>one scalar subquery per pivot cell</td><td>conditional aggregation (<code>FILTER</code> / <code>SUM(CASE …)</code>)</td></tr>
+<tr><td><code>COUNT(*) &gt; 0</code> to test existence</td><td><code>EXISTS</code> (semi-join, stops at the first match)</td></tr>
+<tr><td>JOIN + DISTINCT to undo fan-out</td><td><code>EXISTS</code>, or aggregate each child table before joining</td></tr>
+<tr><td>counting rows below / above for a median</td><td><code>percentile_cont</code>, or ROW_NUMBER + COUNT</td></tr>
+</table></div>
+
+<div data-id="t9-never-ordered"></div>
+
+<h2 id="exist"><span class="secnum">2</span>Existence: semi-joins and set operations</h2>
+<h3 class="group-h" id="g-exist">Problems · existence</h3>
+<div data-group="t9:exist"></div>
+
+<h2 id="topn"><span class="secnum">3</span>Top-N, latest row and N-th value</h2>
+<h3 class="group-h" id="g-topn">Problems · top-N</h3>
+<div data-group="t9:topn"></div>
+
+<h2 id="agg"><span class="secnum">4</span>Aggregation, pivots and division</h2>
+<h3 class="group-h" id="g-agg">Problems · aggregation</h3>
+<div data-group="t9:agg"></div>
+
+<h2 id="win"><span class="secnum">5</span>Window functions vs self-joins</h2>
+<h3 class="group-h" id="g-win">Problems · windows vs self-joins</h3>
+<div data-group="t9:win"></div>
+
+<p class="foot">SQL Notes · Tier 9. Every approach is run by <code>tools/verify.js</code> on PostgreSQL (PGlite) on both datasets, and its recorded measurements are re-checked before each commit. Problems are described in our own words; links go to the original sites.</p>
+</section></main>
+</div>
+<script src="assets/js/core.js?v=8"></script>
+<script src="assets/js/site.js?v=8"></script>
+<script src="assets/js/engine.js?v=8"></script>
+<script src="assets/js/viz.js?v=8"></script>
+<script src="assets/data/shared.js?v=8"></script>
+<script src="assets/data/t9.js?v=8"></script>
+<script>SQ.boot();</script>
+</body>
+</html>

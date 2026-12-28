@@ -782,6 +782,88 @@
   }
   const planTypes = pv => pv.nodes.map(x => x.n['Node Type']);
 
+  // ------------------------------------------------------------------ Approaches at scale
+  // A bigger copy of the six shared tables (same names, same columns, same kinds of quirks: NULL
+  // customers, guest orders, unpriced products, mixed-case duplicate emails, a manager who left),
+  // generated without random() so every run and every reader gets the same rows and plans. It
+  // lives in schema "scale" and is built once per page / verify run. Every table stays under
+  // 30 000 rows, so ANALYZE reads all of them and statistics are exact and repeatable.
+  const SCALE_SQL = String.raw`
+CREATE TABLE employees (emp_id int PRIMARY KEY, name text NOT NULL, dept text, manager_id int, salary int NOT NULL, hired_on date NOT NULL);
+INSERT INTO employees
+SELECT g, 'Emp ' || g,
+       CASE WHEN g % 97 = 0 THEN NULL ELSE (ARRAY['Eng','Sales','Support','Ops','Finance','Exec'])[1 + g % 6] END,
+       CASE WHEN g = 1 THEN NULL WHEN g % 250 = 0 THEN 99999 ELSE 1 + (g - 2) / 5 END,
+       40000 + (g * 7919 % 150) * 1000,
+       DATE '2015-01-01' + (g * 37 % 3650)
+FROM generate_series(1, 600) AS g;
+CREATE TABLE customers (customer_id int PRIMARY KEY, name text NOT NULL, email text, city text, signup_date date NOT NULL);
+INSERT INTO customers
+SELECT g, 'Customer ' || g,
+       CASE WHEN g % 50 = 0 THEN NULL WHEN g % 170 = 0 THEN 'C' || (g - 1) || '@Mail.com' ELSE 'c' || g || '@mail.com' END,
+       CASE WHEN g % 40 = 0 THEN NULL ELSE (ARRAY['Lisbon','Porto','Paris','Berlin','Tokyo','Lagos','Rome','Oslo','Seoul','Austin'])[1 + g % 10] END,
+       DATE '2024-01-01' + (g * 13 % 366)
+FROM generate_series(1, 1200) AS g;
+CREATE TABLE products (product_id int PRIMARY KEY, name text NOT NULL, category text NOT NULL, price numeric(8,2));
+INSERT INTO products
+SELECT g, 'Product ' || g, (ARRAY['Electronics','Furniture','Stationery','Garden','Toys'])[1 + g % 5],
+       CASE WHEN g % 60 = 0 THEN NULL ELSE 1 + (g * 37 % 900) END
+FROM generate_series(1, 240) AS g;
+CREATE TABLE orders (order_id int PRIMARY KEY, customer_id int REFERENCES customers, ordered_at timestamp NOT NULL, status text NOT NULL);
+INSERT INTO orders
+SELECT g, CASE WHEN g % 200 = 0 THEN NULL ELSE 1 + (g * 7919 % 1100) END,
+       TIMESTAMP '2024-01-01' + (g * 1571 % 525600) * INTERVAL '1 minute',
+       CASE WHEN g % 50 = 0 THEN 'cancelled' WHEN g % 20 = 0 THEN 'returned' WHEN g % 7 = 0 THEN 'shipped' ELSE 'delivered' END
+FROM generate_series(1, 6000) AS g;
+CREATE TABLE order_items (order_id int REFERENCES orders, product_id int REFERENCES products, qty int NOT NULL, unit_price numeric(8,2) NOT NULL, PRIMARY KEY (order_id, product_id));
+INSERT INTO order_items
+SELECT o, pid, qty, 1 + (pid * 37 % 900)
+FROM (SELECT o, 1 + ((o * 31 + o / 7) % 240) AS pid, 1 + o % 4 AS qty FROM generate_series(1, 6000) AS o
+      UNION ALL
+      SELECT o, 1 + ((o * 31 + o / 7 + 121) % 240), 1 + o % 3 FROM generate_series(2, 6000, 2) AS o) AS x;
+CREATE TABLE events (event_id int PRIMARY KEY, customer_id int REFERENCES customers, event_time timestamp NOT NULL, event_type text NOT NULL);
+INSERT INTO events
+SELECT g, CASE WHEN g % 30 = 0 THEN NULL ELSE 1 + (g * 101 % 1200) END,
+       TIMESTAMP '2024-01-01' + (g * 997 % 525600) * INTERVAL '1 minute',
+       (ARRAY['visit','visit','visit','visit','view','view','view','cart','cart','purchase'])[1 + g % 10]
+FROM generate_series(1, 12000) AS g;
+VACUUM ANALYZE employees;
+VACUUM ANALYZE customers;
+VACUUM ANALYZE products;
+VACUUM ANALYZE orders;
+VACUUM ANALYZE order_items;
+VACUUM ANALYZE events;`;
+  const SCALE_SCHEMA = 'scale';
+  const BENCH_OPTS = 'ANALYZE, COSTS, TIMING OFF, SUMMARY OFF, BUFFERS OFF, FORMAT JSON';
+  const benchSql = sql => `EXPLAIN (${BENCH_OPTS}) ${sql.trim().replace(/;\s*$/, '')}`;
+  // Work a plan really did: every row a node produced or looked at and threw away, times its loops.
+  // Deterministic (no timing), so it can be stored, compared and re-checked.
+  function benchStats(r) {
+    let j = r.rows[0][0]; if (typeof j === 'string') j = JSON.parse(j);
+    const root = j[0].Plan;
+    let work = 0; const types = [];
+    (function walk(n) {
+      const loops = n['Actual Loops'] || 0;
+      work += ((n['Actual Rows'] || 0) + (n['Rows Removed by Filter'] || 0) + (n['Rows Removed by Join Filter'] || 0) + (n['Rows Removed by Index Recheck'] || 0)) * loops;
+      types.push(nodeTitle(n));
+      (n.Plans || []).forEach(walk);
+    })(root);
+    return { cost: root['Total Cost'], work: Math.round(work), rows: root['Actual Rows'], types };
+  }
+  // Measure every approach of a problem on the scaled tables. scaleRun(sql, before) → result.
+  // Used by tools/bench.js (records), tools/verify.js (re-checks) and the page (re-measures).
+  const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  async function measureApproaches(p, scaleRun, skip) {
+    const out = [];
+    for (const [i, a] of p.approaches.entries()) {
+      if (skip && skip(a, i)) { out.push(null); continue; }
+      const t = nowMs();
+      const st = benchStats(await scaleRun(benchSql(a.sql || p.sql), a.before));
+      out.push({ work: st.work, cost: Math.round(st.cost * 100) / 100, ms: Math.round(nowMs() - t), types: st.types });
+    }
+    return out;
+  }
+
   // ------------------------------------------------------------------ Index view
   // The index's entries in key order (the real rows of the table, sorted the way the B-tree keeps
   // them), cut into small illustrative pages. `seek` is the part of the predicate the tree can
@@ -808,5 +890,5 @@
   return { tokenize, blankComments, sigTokens, analyze, fmtVal, toResult, PARSERS, parseExpected, compare, endsWithOrderBy,
     splitNotes, cleanCode, lineOf, setupSQL, setupChunks, execSetup, tablesIn, useShared, schemaFor, pipeline, liveRows, joinPlan, joinView, nullSql, esc, short, key,
     parseCTEs, splitUnion, recursiveSql, recursionView, rowSql, overParts, fnParts, windowKind, windowSql, windowView, normWin,
-    planSql, planView, planNodes, nodeTitle, nodeDetails, misestimate, planTypes, NODE_NOTES, indexView };
+    SCALE_SQL, SCALE_SCHEMA, benchSql, benchStats, measureApproaches, planSql, planView, planNodes, nodeTitle, nodeDetails, misestimate, planTypes, NODE_NOTES, indexView };
 });

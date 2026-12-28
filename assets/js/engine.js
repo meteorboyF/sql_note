@@ -32,6 +32,22 @@
       queue = job.catch(() => {});
       return job;
     },
+    // Run a query on the scaled copy of the shared tables (schema "scale", built once per page).
+    // `before` (e.g. CREATE INDEX) runs in a transaction that is rolled back afterwards.
+    scale(sql, before) {
+      return E.exclusive(async db => {
+        if (!E.scaleBuilt) { await SQC.execSetup(db, SQC.SCALE_SCHEMA, SQC.SCALE_SQL); E.scaleBuilt = true; }
+        await db.exec(`SET search_path TO ${SQC.SCALE_SCHEMA}, public`);
+        await db.exec('BEGIN');
+        try {
+          if (before) await db.exec(before);
+          const t0 = performance.now();
+          const r = SQC.toResult(await db.exec(sql, { rowMode: 'array' }));
+          r.ms = performance.now() - t0;
+          return r;
+        } finally { await db.exec('ROLLBACK'); }
+      });
+    },
     // run(sql, {before, after}) for one problem card: fresh tables, then the query.
     runner(card) {
       return (sql, opts = {}) => E.exclusive(async db => {

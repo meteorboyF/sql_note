@@ -858,8 +858,9 @@ VACUUM ANALYZE events;`;
     for (const [i, a] of p.approaches.entries()) {
       if (skip && skip(a, i)) { out.push(null); continue; }
       const t = nowMs();
-      const st = benchStats(await scaleRun(benchSql(a.sql || p.sql), a.before));
-      out.push({ work: st.work, cost: Math.round(st.cost * 100) / 100, ms: Math.round(nowMs() - t), types: st.types });
+      const r = await scaleRun(benchSql(a.sql || p.sql), a.before);
+      const st = benchStats(r);
+      out.push({ work: st.work, cost: Math.round(st.cost * 100) / 100, ms: Math.round(r.ms !== undefined ? r.ms : nowMs() - t), types: st.types });
     }
     return out;
   }

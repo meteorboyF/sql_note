@@ -24,7 +24,7 @@ const REC = /bench: (\{"pg":.*?"end":1\}|'\?bench')/;
   const scaleRun = async (sql, before) => {
     await db.exec(`SET search_path TO ${SQC.SCALE_SCHEMA}, public`);
     await db.exec('BEGIN');
-    try { if (before) await db.exec(before); return SQC.toResult(await db.exec(sql, { rowMode: 'array' })); }
+    try { if (before) await db.exec(before); const t = performance.now(); const r = SQC.toResult(await db.exec(sql, { rowMode: 'array' })); r.ms = performance.now() - t; return r; } // the query only, not building the index
     finally { await db.exec('ROLLBACK'); }
   };
   const SQ = {};
